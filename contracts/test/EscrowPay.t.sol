@@ -650,9 +650,18 @@ contract EscrowPayTest is Test {
             vm.prank(payer);
             escrow.release(id, a);
             vm.prank(payer);
-            vm.expectRevert(EscrowPay.OverRelease.selector);
-            escrow.release(id, b);
-            assertEq(escrow.getEscrow(id).released, a);
+            if (a == AMOUNT) {
+                // First release completed the escrow (released == funded), so
+                // the second release hits the status guard before the amount
+                // guard: NotActive, not OverRelease. Released stays AMOUNT.
+                vm.expectRevert(EscrowPay.NotActive.selector);
+                escrow.release(id, b);
+                assertEq(escrow.getEscrow(id).released, AMOUNT);
+            } else {
+                vm.expectRevert(EscrowPay.OverRelease.selector);
+                escrow.release(id, b);
+                assertEq(escrow.getEscrow(id).released, a);
+            }
             return;
         }
         vm.prank(payer);
