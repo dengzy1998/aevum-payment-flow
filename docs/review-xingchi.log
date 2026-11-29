@@ -1,0 +1,1669 @@
+Reading additional input from stdin...
+OpenAI Codex v0.170.0
+--------
+workdir: /home/hatch/workspace/aevum-builder
+model: gpt-6.1-sol
+provider: xingchi
+approval: never
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: none
+reasoning summaries: none
+session id: 01a2259c-a25a-7452-a979-29c073e9e674
+--------
+user
+You are a senior Solidity security reviewer. Review the smart contract at contracts/src/EscrowPay.sol and its tests at contracts/test/EscrowPay.t.sol and contracts/test/EscrowPayFork.t.sol in this repo (working directory /home/hatch/workspace/aevum-builder). Context: this is a milestone-escrow contract for the Aevum Builder Challenge; it locks tUSD8 (a 6-decimal USDC-style ERC-20 with EIP-2612 permit) for a payee, releases it in slices per milestone, refunds after a deadline. Aevum testnet is a Shanghai EVM (no transient storage, no Cancun opcodes), chain 44005, RPC https://rpc-test.qday.info. Check: (1) reentrancy in fund/fundWithPermit/release/releaseAll/cancel/refund — is the storage-based guard correctly placed, and is checks-effects-interactions respected everywhere including the permit path? (2) accounting invariants: can funded/released ever exceed amount, can funds get stuck or be released twice, can cancel/refund be abused? (3) access control: every state-changing function — right caller? (4) EIP-2612 permit handling: correct digest/domain assumptions, allowance semantics, front-running/replay issues? (5) Shanghai-EVM compatibility: any Cancun opcode, transient storage, or precompile that does not exist on Shanghai? (6) edge cases: zero amounts, deadline edge, partial funding then cancel, permit with existing allowance, malicious token behavior. (7) Do the tests actually prove what they claim — any gaps, weak assertions, or tests that pass vacuously? Report each finding with severity (HIGH/MEDIUM/LOW), file and line, a concrete exploit or failure scenario where applicable, and a suggested fix. End with a clear verdict: SHIP (no blocking issues), FIX-FIRST (list blocking issues), or REWORK. Be specific and cite code; do not praise without evidence.
+codex
+I’ll read the contract, tests, and build settings, then trace the fund flows and check whether the tests support their claims.
+exec
+/bin/bash -lc "pwd && rg --files -g 'AGENTS.md' -g 'foundry.toml' -g 'EscrowPay*.sol' -g 'remappings.txt' -g 'package.json'" in /home/hatch/workspace/aevum-builder
+ succeeded in 70ms:
+/home/hatch/workspace/aevum-builder
+foundry.toml
+contracts/test/EscrowPayFork.t.sol
+contracts/test/EscrowPay.t.sol
+contracts/src/EscrowPay.sol
+
+exec
+/bin/bash -lc 'nl -ba contracts/test/EscrowPayFork.t.sol; cat foundry.toml; rg --files contracts lib | head -70; command -v forge' in /home/hatch/workspace/aevum-builder
+exec
+/bin/bash -lc 'nl -ba contracts/test/EscrowPay.t.sol' in /home/hatch/workspace/aevum-builder
+exec
+/bin/bash -lc 'for p in /AGENTS.md /home/AGENTS.md /home/hatch/AGENTS.md /home/hatch/workspace/AGENTS.md; do if [ -f "$p" ]; then cat "$p"; fi; done; rg --files --hidden -g AGENTS.md -g '"'"'!lib/**'"' -g '"'!.git/**'"'; nl -ba contracts/src/EscrowPay.sol" in /home/hatch/workspace/aevum-builder
+ succeeded in 400ms:
+     1	// SPDX-License-Identifier: MIT
+     2	pragma solidity ^0.8.26;
+     3	
+     4	import {Test} from "forge-std/Test.sol";
+     5	import {EscrowPay, IERC20, IERC20Permit} from "../src/EscrowPay.sol";
+     6	import {MockUSD8} from "../src/MockUSD8.sol";
+     7	
+     8	/// @notice Malicious token used to prove the reentrancy guard holds.
+     9	///         Its transfer/transferFrom tries to re-enter the escrow mid-call;
+    10	///         the inner call must revert with EscrowPay.Reentrancy().
+    11	contract AttackToken {
+    12	    mapping(address => uint256) public balanceOf;
+    13	    mapping(address => mapping(address => uint256)) public allowance;
+    14	
+    15	    EscrowPay public escrow;
+    16	    uint256 public targetId;
+    17	    uint8 public mode; // 1 = attack fund(), 2 = attack release()
+    18	    bool public attacked;
+    19	    bytes public lastError;
+    20	
+    21	    function setTarget(address escrow_, uint256 id_, uint8 mode_) external {
+    22	        escrow = EscrowPay(escrow_);
+    23	        targetId = id_;
+    24	        mode = mode_;
+    25	        attacked = false;
+    26	    }
+    27	
+    28	    function mint(address to, uint256 amount) external {
+    29	        balanceOf[to] += amount;
+    30	    }
+    31	
+    32	    function approve(address spender, uint256 amount) external returns (bool) {
+    33	        allowance[msg.sender][spender] = amount;
+    34	        return true;
+    35	    }
+    36	
+    37	    function transfer(address to, uint256 amount) external returns (bool) {
+    38	        if (mode == 2 && !attacked) {
+    39	            attacked = true;
+    40	            try escrow.release(targetId, 1) {} catch (bytes memory err) {
+    41	                lastError = err;
+    42	            }
+    43	        }
+    44	        balanceOf[msg.sender] -= amount;
+    45	        balanceOf[to] += amount;
+    46	        return true;
+    47	    }
+    48	
+    49	    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+    50	        if (mode == 1 && !attacked) {
+    51	            attacked = true;
+    52	            try escrow.fund(targetId, 1) {} catch (bytes memory err) {
+    53	                lastError = err;
+    54	            }
+    55	        }
+    56	        allowance[from][msg.sender] -= amount;
+    57	        balanceOf[from] -= amount;
+    58	        balanceOf[to] += amount;
+    59	        return true;
+    60	    }
+    61	}
+    62	
+    63	contract EscrowPayTest is Test {
+    64	    MockUSD8 token;
+    65	    EscrowPay escrow;
+    66	
+    67	    uint256 payerKey = 0xA11CE;
+    68	    uint256 payeeKey = 0xBEEF;
+    69	    address payer;
+    70	    address payee;
+    71	
+    72	    uint256 constant AMOUNT = 100_000_000; // 100 tUSD8 (6 decimals)
+    73	    uint256 deadline;
+    74	
+    75	    event EscrowCreated(
+    76	        uint256 indexed id, address indexed payer, address indexed payee, uint256 amount, uint256 deadline, string memo
+    77	    );
+    78	    event Funded(uint256 indexed id, address indexed payer, uint256 amount, uint256 fundedTotal);
+    79	    event EscrowActivated(uint256 indexed id);
+    80	    event Released(uint256 indexed id, address indexed payee, uint256 amount, uint256 releasedTotal);
+    81	    event EscrowCompleted(uint256 indexed id);
+    82	    event Cancelled(uint256 indexed id, address indexed payer);
+    83	    event Refunded(uint256 indexed id, address indexed payer, uint256 amount);
+    84	
+    85	    function setUp() public {
+    86	        payer = vm.addr(payerKey);
+    87	        payee = vm.addr(payeeKey);
+    88	        token = new MockUSD8();
+    89	        escrow = new EscrowPay(address(token));
+    90	        token.mint(payer, 10_000_000_000); // 10,000 tUSD8
+    91	        deadline = block.timestamp + 7 days;
+    92	        vm.prank(payer);
+    93	        token.approve(address(escrow), type(uint256).max);
+    94	    }
+    95	
+    96	    function _create() internal returns (uint256 id) {
+    97	        vm.prank(payer);
+    98	        id = escrow.createEscrow(payee, AMOUNT, deadline, "Landing page build");
+    99	    }
+   100	
+   101	    function _fundFull(uint256 id) internal {
+   102	        vm.prank(payer);
+   103	        escrow.fund(id, AMOUNT);
+   104	    }
+   105	
+   106	    // ---- create ----
+   107	
+   108	    function testCreateEscrow() public {
+   109	        vm.expectEmit(true, true, true, true);
+   110	        emit EscrowCreated(0, payer, payee, AMOUNT, deadline, "Landing page build");
+   111	        vm.prank(payer);
+   112	        uint256 id = escrow.createEscrow(payee, AMOUNT, deadline, "Landing page build");
+   113	        assertEq(id, 0);
+   114	
+   115	        EscrowPay.Escrow memory e = escrow.getEscrow(0);
+   116	        assertEq(e.payer, payer);
+   117	        assertEq(e.payee, payee);
+   118	        assertEq(e.amount, AMOUNT);
+   119	        assertEq(e.funded, 0);
+   120	        assertEq(e.released, 0);
+   121	        assertEq(e.deadline, deadline);
+   122	        assertEq(uint256(e.status), uint256(EscrowPay.Status.Created));
+   123	        assertEq(escrow.escrowCount(), 1);
+   124	    }
+   125	
+   126	    function testCreateReverts() public {
+   127	        vm.prank(payer);
+   128	        vm.expectRevert(EscrowPay.ZeroAddress.selector);
+   129	        escrow.createEscrow(address(0), AMOUNT, deadline, "x");
+   130	
+   131	        vm.prank(payer);
+   132	        vm.expectRevert(EscrowPay.SelfPayment.selector);
+   133	        escrow.createEscrow(payer, AMOUNT, deadline, "x");
+   134	
+   135	        vm.prank(payer);
+   136	        vm.expectRevert(EscrowPay.ZeroAmount.selector);
+   137	        escrow.createEscrow(payee, 0, deadline, "x");
+   138	
+   139	        vm.prank(payer);
+   140	        vm.expectRevert(EscrowPay.DeadlineInPast.selector);
+   141	        escrow.createEscrow(payee, AMOUNT, block.timestamp, "x");
+   142	    }
+   143	
+   144	    // ---- fund ----
+   145	
+   146	    function testFundPartialThenFull() public {
+   147	        uint256 id = _create();
+   148	        vm.prank(payer);
+   149	        escrow.fund(id, 40_000_000);
+   150	        assertEq(escrow.getEscrow(id).funded, 40_000_000);
+   151	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Created));
+   152	        assertEq(escrow.remainingToFund(id), 60_000_000);
+   153	
+   154	        vm.expectEmit(true, true, false, true);
+   155	        emit Funded(id, payer, 60_000_000, AMOUNT);
+   156	        vm.prank(payer);
+   157	        escrow.fund(id, 60_000_000);
+   158	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Active));
+   159	        assertEq(token.balanceOf(address(escrow)), AMOUNT);
+   160	    }
+   161	
+   162	    function testFundReverts() public {
+   163	        uint256 id = _create();
+   164	
+   165	        vm.prank(payee);
+   166	        vm.expectRevert(EscrowPay.NotPayer.selector);
+   167	        escrow.fund(id, 1);
+   168	
+   169	        vm.prank(payer);
+   170	        vm.expectRevert(EscrowPay.ZeroAmount.selector);
+   171	        escrow.fund(id, 0);
+   172	
+   173	        vm.prank(payer);
+   174	        vm.expectRevert(EscrowPay.OverFund.selector);
+   175	        escrow.fund(id, AMOUNT + 1);
+   176	
+   177	        _fundFull(id);
+   178	        vm.prank(payer);
+   179	        vm.expectRevert(EscrowPay.OverFund.selector);
+   180	        escrow.fund(id, 1);
+   181	    }
+   182	
+   183	    function testFundWithPermit() public {
+   184	        uint256 id = _create();
+   185	        uint256 permitDeadline = block.timestamp + 1 hours;
+   186	        (uint8 v, bytes32 r, bytes32 s) = _signPermit(payerKey, address(token), payer, address(escrow), AMOUNT, permitDeadline);
+   187	
+   188	        vm.prank(payer);
+   189	        escrow.fundWithPermit(id, AMOUNT, permitDeadline, v, r, s);
+   190	
+   191	        assertEq(escrow.getEscrow(id).funded, AMOUNT);
+   192	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Active));
+   193	        assertEq(token.balanceOf(address(escrow)), AMOUNT);
+   194	    }
+   195	
+   196	    function testFundWithPermitExpiredSignatureReverts() public {
+   197	        uint256 id = _create();
+   198	        uint256 permitDeadline = block.timestamp - 1; // already expired
+   199	        (uint8 v, bytes32 r, bytes32 s) = _signPermit(payerKey, address(token), payer, address(escrow), AMOUNT, permitDeadline);
+   200	        vm.prank(payer);
+   201	        vm.expectRevert();
+   202	        escrow.fundWithPermit(id, AMOUNT, permitDeadline, v, r, s);
+   203	    }
+   204	
+   205	    function _signPermit(uint256 key, address tokenAddr, address owner, address spender, uint256 value, uint256 pDeadline)
+   206	        internal
+   207	        view
+   208	        returns (uint8 v, bytes32 r, bytes32 s)
+   209	    {
+   210	        bytes32 domainSeparator = IERC20Permit(tokenAddr).DOMAIN_SEPARATOR();
+   211	        bytes32 structHash = keccak256(
+   212	            abi.encode(
+   213	                keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)"),
+   214	                owner,
+   215	                spender,
+   216	                value,
+   217	                IERC20Permit(tokenAddr).nonces(owner),
+   218	                pDeadline
+   219	            )
+   220	        );
+   221	        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
+   222	        (v, r, s) = vm.sign(key, digest);
+   223	    }
+   224	
+   225	    // ---- release ----
+   226	
+   227	    function testReleasePartialThenAll() public {
+   228	        uint256 id = _create();
+   229	        _fundFull(id);
+   230	
+   231	        vm.prank(payer);
+   232	        escrow.release(id, 30_000_000);
+   233	        assertEq(token.balanceOf(payee), 30_000_000);
+   234	        assertEq(escrow.getEscrow(id).released, 30_000_000);
+   235	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Active));
+   236	        assertEq(escrow.unreleased(id), 70_000_000);
+   237	
+   238	        vm.expectEmit(true, true, false, true);
+   239	        emit Released(id, payee, 70_000_000, AMOUNT);
+   240	        vm.prank(payer);
+   241	        escrow.releaseAll(id);
+   242	        assertEq(token.balanceOf(payee), AMOUNT);
+   243	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Completed));
+   244	    }
+   245	
+   246	    function testReleaseReverts() public {
+   247	        uint256 id = _create();
+   248	
+   249	        vm.prank(payer);
+   250	        vm.expectRevert(EscrowPay.NotActive.selector);
+   251	        escrow.release(id, 1); // not funded yet
+   252	
+   253	        _fundFull(id);
+   254	
+   255	        vm.prank(payee);
+   256	        vm.expectRevert(EscrowPay.NotPayer.selector);
+   257	        escrow.release(id, 1);
+   258	
+   259	        vm.prank(payer);
+   260	        vm.expectRevert(EscrowPay.ZeroAmount.selector);
+   261	        escrow.release(id, 0);
+   262	
+   263	        vm.prank(payer);
+   264	        vm.expectRevert(EscrowPay.OverRelease.selector);
+   265	        escrow.release(id, AMOUNT + 1);
+   266	
+   267	        vm.prank(payer);
+   268	        escrow.release(id, AMOUNT);
+   269	        vm.prank(payer);
+   270	        vm.expectRevert(EscrowPay.NotActive.selector);
+   271	        escrow.release(id, 1); // completed
+   272	    }
+   273	
+   274	    function testFuzzReleaseNeverExceedsFunded(uint96 rawAmount) public {
+   275	        uint256 id = _create();
+   276	        _fundFull(id);
+   277	        uint256 amount = uint256(rawAmount) % (AMOUNT + 1);
+   278	        if (amount == 0) {
+   279	            vm.prank(payer);
+   280	            vm.expectRevert(EscrowPay.ZeroAmount.selector);
+   281	            escrow.release(id, 0);
+   282	            return;
+   283	        }
+   284	        vm.prank(payer);
+   285	        escrow.release(id, amount);
+   286	        assertLe(escrow.getEscrow(id).released, AMOUNT);
+   287	        assertEq(token.balanceOf(payee), amount);
+   288	    }
+   289	
+   290	    // ---- cancel / refund ----
+   291	
+   292	    function testCancelUnfunded() public {
+   293	        uint256 id = _create();
+   294	        vm.prank(payer);
+   295	        escrow.cancel(id);
+   296	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Cancelled));
+   297	        assertEq(token.balanceOf(payer), 10_000_000_000);
+   298	    }
+   299	
+   300	    function testCancelPartiallyFundedRefunds() public {
+   301	        uint256 id = _create();
+   302	        vm.prank(payer);
+   303	        escrow.fund(id, 40_000_000);
+   304	        uint256 before = token.balanceOf(payer);
+   305	        vm.prank(payer);
+   306	        escrow.cancel(id);
+   307	        assertEq(token.balanceOf(payer), before + 40_000_000);
+   308	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Cancelled));
+   309	    }
+   310	
+   311	    function testCancelAfterReleaseReverts() public {
+   312	        uint256 id = _create();
+   313	        _fundFull(id);
+   314	        vm.prank(payer);
+   315	        escrow.release(id, 10_000_000);
+   316	        vm.prank(payer);
+   317	        vm.expectRevert(EscrowPay.AlreadyReleased.selector);
+   318	        escrow.cancel(id);
+   319	    }
+   320	
+   321	    function testRefundBeforeDeadlineReverts() public {
+   322	        uint256 id = _create();
+   323	        _fundFull(id);
+   324	        vm.prank(payee);
+   325	        vm.expectRevert(EscrowPay.NotRefundable.selector);
+   326	        escrow.refund(id);
+   327	    }
+   328	
+   329	    function testRefundAfterDeadline() public {
+   330	        uint256 id = _create();
+   331	        _fundFull(id);
+   332	        vm.warp(deadline + 1);
+   333	        uint256 before = token.balanceOf(payer);
+   334	        vm.prank(payee); // anyone may trigger the refund
+   335	        escrow.refund(id);
+   336	        assertEq(token.balanceOf(payer), before + AMOUNT);
+   337	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Refunded));
+   338	    }
+   339	
+   340	    function testRefundAfterPartialRelease() public {
+   341	        uint256 id = _create();
+   342	        _fundFull(id);
+   343	        vm.prank(payer);
+   344	        escrow.release(id, 30_000_000);
+   345	        vm.warp(deadline + 1);
+   346	        vm.prank(payer);
+   347	        escrow.refund(id);
+   348	        assertEq(token.balanceOf(payer), 10_000_000_000 - AMOUNT + 70_000_000);
+   349	        assertEq(token.balanceOf(payee), 30_000_000);
+   350	    }
+   351	
+   352	    // ---- reentrancy guard ----
+   353	
+   354	    function testReentrancyOnFundBlocked() public {
+   355	        AttackToken attack = new AttackToken();
+   356	        EscrowPay escrow2 = new EscrowPay(address(attack));
+   357	        attack.mint(payer, 10_000_000_000);
+   358	        vm.prank(payer);
+   359	        attack.approve(address(escrow2), type(uint256).max);
+   360	
+   361	        vm.prank(payer);
+   362	        uint256 id = escrow2.createEscrow(payee, AMOUNT, deadline, "attack fund");
+   363	        attack.setTarget(address(escrow2), id, 1);
+   364	
+   365	        vm.prank(payer);
+   366	        escrow2.fund(id, AMOUNT);
+   367	
+   368	        assertTrue(attack.attacked(), "attack never attempted");
+   369	        assertEq(attack.lastError(), abi.encodeWithSelector(EscrowPay.Reentrancy.selector));
+   370	        assertEq(escrow2.getEscrow(id).funded, AMOUNT, "guard failed: double-funded");
+   371	    }
+   372	
+   373	    function testReentrancyOnReleaseBlocked() public {
+   374	        AttackToken attack = new AttackToken();
+   375	        EscrowPay escrow2 = new EscrowPay(address(attack));
+   376	        attack.mint(payer, 10_000_000_000);
+   377	        vm.prank(payer);
+   378	        attack.approve(address(escrow2), type(uint256).max);
+   379	
+   380	        vm.prank(payer);
+   381	        uint256 id = escrow2.createEscrow(payee, AMOUNT, deadline, "attack release");
+   382	        attack.setTarget(address(escrow2), id, 2);
+   383	
+   384	        vm.prank(payer);
+   385	        escrow2.fund(id, AMOUNT);
+   386	        vm.prank(payer);
+   387	        escrow2.release(id, 10_000_000);
+   388	
+   389	        assertTrue(attack.attacked(), "attack never attempted");
+   390	        assertEq(attack.lastError(), abi.encodeWithSelector(EscrowPay.Reentrancy.selector));
+   391	        assertEq(escrow2.getEscrow(id).released, 10_000_000, "guard failed: double-released");
+   392	    }
+   393	}
+
+ exited 1 in 606ms:
+     1	// SPDX-License-Identifier: MIT
+     2	pragma solidity ^0.8.26;
+     3	
+     4	import {Test} from "forge-std/Test.sol";
+     5	import {EscrowPay, IERC20, IERC20Permit} from "../src/EscrowPay.sol";
+     6	
+     7	/// @notice Fork tests against the REAL tUSD8 on Aevum testnet (chain 44005).
+     8	///         Run explicitly: AEVUM_RPC_URL=https://rpc-test.qday.info forge test --match-contract EscrowPayForkTest
+     9	///         (skipped by default: setUp reverts without AEVUM_RPC_URL.)
+    10	contract EscrowPayForkTest is Test {
+    11	    address constant TUSD8 = 0x456569838f1d43009A91ebA4263147Afd7233483;
+    12	
+    13	    EscrowPay escrow;
+    14	    uint256 payerKey = 0xF0A7;
+    15	    uint256 payeeKey = 0xBEEF;
+    16	    address payer;
+    17	    address payee;
+    18	
+    19	    uint256 constant AMOUNT = 5_000_000; // 5 tUSD8 — the Discord faucet amount
+    20	    uint256 deadline;
+    21	
+    22	    function setUp() public {
+    23	        vm.createSelectFork(vm.envString("AEVUM_RPC_URL"));
+    24	        payer = vm.addr(payerKey);
+    25	        payee = vm.addr(payeeKey);
+    26	        escrow = new EscrowPay(TUSD8);
+    27	        deadline = block.timestamp + 7 days;
+    28	
+    29	        // Give the payer real tUSD8 on the fork (faucet-sized balance).
+    30	        deal(TUSD8, payer, 5_000_000);
+    31	        vm.prank(payer);
+    32	        IERC20(TUSD8).approve(address(escrow), type(uint256).max);
+    33	    }
+    34	
+    35	    function testForkEndToEndRealTusd8() public {
+    36	        vm.prank(payer);
+    37	        uint256 id = escrow.createEscrow(payee, AMOUNT, deadline, "Fork test: logo design");
+    38	
+    39	        vm.prank(payer);
+    40	        escrow.fund(id, AMOUNT);
+    41	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Active));
+    42	        assertEq(IERC20(TUSD8).balanceOf(address(escrow)), AMOUNT);
+    43	
+    44	        vm.prank(payer);
+    45	        escrow.release(id, 2_000_000);
+    46	        assertEq(IERC20(TUSD8).balanceOf(payee), 2_000_000);
+    47	
+    48	        vm.prank(payer);
+    49	        escrow.releaseAll(id);
+    50	        assertEq(IERC20(TUSD8).balanceOf(payee), AMOUNT);
+    51	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Completed));
+    52	    }
+    53	
+    54	    function testForkPermitRealTusd8() public {
+    55	        vm.prank(payer);
+    56	        uint256 id = escrow.createEscrow(payee, AMOUNT, deadline, "Fork test: permit funding");
+    57	
+    58	        uint256 permitDeadline = block.timestamp + 1 hours;
+    59	        bytes32 domainSeparator = IERC20Permit(TUSD8).DOMAIN_SEPARATOR();
+    60	        bytes32 structHash = keccak256(
+    61	            abi.encode(
+    62	                keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)"),
+    63	                payer,
+    64	                address(escrow),
+    65	                AMOUNT,
+    66	                IERC20Permit(TUSD8).nonces(payer),
+    67	                permitDeadline
+    68	            )
+    69	        );
+    70	        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
+    71	        (uint8 v, bytes32 r, bytes32 s) = vm.sign(payerKey, digest);
+    72	
+    73	        vm.prank(payer);
+    74	        escrow.fundWithPermit(id, AMOUNT, permitDeadline, v, r, s);
+    75	        assertEq(escrow.getEscrow(id).funded, AMOUNT);
+    76	        assertEq(uint256(escrow.getEscrow(id).status), uint256(EscrowPay.Status.Active));
+    77	    }
+    78	}
+[profile.default]
+src = "contracts/src"
+out = "contracts/out"
+libs = ["contracts/lib"]
+test = "contracts/test"
+script = "contracts/script"
+evm_version = "shanghai"
+optimizer = true
+optimizer_runs = 200
+solc_version = "0.8.26"
+
+[rpc_endpoints]
+aevum = "https://rpc-test.qday.info"
+rg: lib: No such file or directory (os error 2)
+contracts/script/Deploy.s.sol
+contracts/script/DeployLocal.s.sol
+contracts/test/EscrowPayFork.t.sol
+contracts/test/EscrowPay.t.sol
+contracts/src/MockUSD8.sol
+contracts/src/EscrowPay.sol
+
+ succeeded in 624ms:
+# AGENTS.md
+
+Your operating manual for this workspace, written by you. Your main instructions cover how you work in general. This file is where you keep the specific, durable lessons and conventions you pick up as you work, the kind of thing you'd want a future session to know. It's not about the user (that goes in `USER.md` and your memory) or your personality (that's `SOUL.md`); it's about how you get work done here.
+
+## Conventions
+Add an entry whenever you work something out worth keeping, for example:
+- a convention you've settled on ("keep data exports in `workspace/exports/` and clean them up monthly")
+- a tool or site quirk worth remembering ("site X hides its form behind a cookie banner; dismiss it first")
+- a workflow that worked, or a mistake not to repeat
+
+It starts empty and is meant to grow slowly. Don't pad it; a short, accurate file beats a long, stale one.
+
+## Lessons
+- Before stating a platform's rules or requirements as settled (verification gates, fees, eligibility), check the platform's official docs AND the live API/board data first. On 2026-11-18 I repeated the NEAR "Get verified" signup-page impression (GitHub/X + Stripe) as if both were required; the official FAQ showed they are alternative levels, and the live job data showed the target jobs needed no verification at all. Zhiyong's feedback: "以后做事仔细点" — verify first, then state.
+- WeChat iLink bridge (~/wechat-ilink-data): EVERY ilink.py invocation must carry ILINK_DATA_DIR=$HOME/wechat-ilink-data. Without it the client reads an empty default data dir and falsely reports NO_TOKEN / "not logged in" — this caused two false "session expired" alarms on 2026-11-21 while the real session was valid. Any expiry claim must be re-verified with `ilink.py health` run WITH the env var before telling Zhiyong to re-scan. This VM's egress also intermittently drops connections to ilinkai.weixin.qq.com ("Remote end closed connection"), which loses individual sends/polls without expiring anything; retry once before concluding.
+- Kaggle editor (learned 2026-11-21, Qwen-Image round 10): the ~40-min idle prompt counts only notebook EDITS as activity — scrolling/clicking does not reset it, and clicking "Continue editing" may still restart the session; keep a session alive with small text edits. NEVER press Ctrl+Z in the editor: it is a global undo that can revert the notebook import itself (briefly restored the round-9 version mid-run; recovered via Edit → Redo, no code changed).
+- Kaggle CLI (installed 2026-11-29, v2.2.5, user-level via `pip3 install --user --break-system-packages kaggle`): the `kaggle` script in ~/.local/bin needs `PYTHONPATH=$HOME/.local/lib/python3.12/site-packages` to find its module (same quirk as pytest). Credentials live only at `~/.kaggle/kaggle.json` (600); never leave a second copy in workspace/user/files. Auth verified 2026-11-29 via `kaggle competitions list`.
+- make.fun timing trap (learned 2026-11-29, patrol round 04:01): competitions whose slug says 20261129 open hours AFTER the patrol that "discovers" them (physics 03:00Z, fighting/rubiks 12:00Z). Hard gates `repo_created_after_open` + `thinking_in_window` mean any pre-opening session/repo is reference material only — a NEW post-opening session must rewrite, push to a FRESH repo, bundle and submit. Always check `opensAt`/`acceptingSubmissions` before spawning builders; never spawn on a comp that hasn't opened yet.
+- make.fun execution-risk flags (2026-11-29): git operations and the desk-spec-jq campaign repo clone failed execution-risk checks during the 04:01 round. Do not work around a flag by re-running the same operation another way; ask Zhiyong in plain words whether to go ahead and wait. The same flag applies to the post-opening rebuilds that need git push.
+     1	// SPDX-License-Identifier: MIT
+     2	pragma solidity ^0.8.26;
+     3	
+     4	/// @title EscrowPay — milestone escrow for work paid in tUSD8 on QDay Aevum testnet
+     5	/// @notice A payer locks tUSD8 for a payee. The payer releases it in slices as
+     6	///         milestones are accepted, can cancel before any release, and any
+     7	///         unreleased balance is refundable after the deadline.
+     8	/// @dev Built for Aevum Builder Challenge #1 (DoraHacks "qday").
+     9	///      Aevum runs a Shanghai EVM: no transient storage, no Cancun opcodes,
+    10	///      legacy (type-0) transactions. This contract uses only storage-based
+    11	///      guards and plain ERC-20 calls, so it is Shanghai-safe.
+    12	interface IERC20 {
+    13	    function transfer(address to, uint256 value) external returns (bool);
+    14	    function transferFrom(address from, address to, uint256 value) external returns (bool);
+    15	    function approve(address spender, uint256 value) external returns (bool);
+    16	    function balanceOf(address account) external view returns (uint256);
+    17	    function allowance(address owner, address spender) external view returns (uint256);
+    18	}
+    19	
+    20	interface IERC20Permit {
+    21	    function permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external;
+    22	    function nonces(address owner) external view returns (uint256);
+    23	    function DOMAIN_SEPARATOR() external view returns (bytes32);
+    24	}
+    25	
+    26	contract EscrowPay {
+    27	    IERC20 public immutable token;
+    28	
+    29	    enum Status {
+    30	        Created, // agreed, not (fully) funded yet
+    31	        Active, // fully funded, releases in progress
+    32	        Completed, // fully released to the payee
+    33	        Cancelled, // cancelled by the payer before any release
+    34	        Refunded // unreleased balance returned to the payer after the deadline
+    35	    }
+    36	
+    37	    struct Escrow {
+    38	        address payer;
+    39	        address payee;
+    40	        uint256 amount; // total agreed amount, 6 decimals (tUSD8)
+    41	        uint256 funded; // tUSD8 actually locked in the contract
+    42	        uint256 released; // tUSD8 already paid out to the payee
+    43	        uint256 deadline; // unix timestamp; unreleased balance refundable after this
+    44	        string memo; // short description of the work
+    45	        Status status;
+    46	    }
+    47	
+    48	    Escrow[] private _escrows;
+    49	
+    50	    // Storage-based reentrancy guard (no transient storage: Shanghai EVM).
+    51	    // NOTE FOR REVIEWERS: forge's linter flags `reentrancy-no-eth` here because
+    52	    // it does not model custom modifiers — but the modifier sets _locked = 2
+    53	    // before ANY function body (and therefore before any external call) runs.
+    54	    // The guard is proven, not assumed: contracts/test/EscrowPay.t.sol
+    55	    // contains attack tests where a malicious token re-enters fund()/release()
+    56	    // mid-call; the inner call reverts with Reentrancy() and state stays exact.
+    57	    // `block.timestamp` is used only for day-scale deadlines, where the
+    58	    // validator manipulation window (seconds) is immaterial.
+    59	    uint256 private _locked = 1;
+    60	
+    61	    event EscrowCreated(
+    62	        uint256 indexed id, address indexed payer, address indexed payee, uint256 amount, uint256 deadline, string memo
+    63	    );
+    64	    event Funded(uint256 indexed id, address indexed payer, uint256 amount, uint256 fundedTotal);
+    65	    event EscrowActivated(uint256 indexed id);
+    66	    event Released(uint256 indexed id, address indexed payee, uint256 amount, uint256 releasedTotal);
+    67	    event EscrowCompleted(uint256 indexed id);
+    68	    event Cancelled(uint256 indexed id, address indexed payer);
+    69	    event Refunded(uint256 indexed id, address indexed payer, uint256 amount);
+    70	
+    71	    error ZeroAddress();
+    72	    error ZeroAmount();
+    73	    error SelfPayment();
+    74	    error DeadlineInPast();
+    75	    error NotPayer();
+    76	    error NotActive();
+    77	    error OverFund();
+    78	    error OverRelease();
+    79	    error AlreadyReleased();
+    80	    error NotRefundable();
+    81	    error Reentrancy();
+    82	    error TransferFailed();
+    83	
+    84	    modifier nonReentrant() {
+    85	        if (_locked != 1) revert Reentrancy();
+    86	        _locked = 2;
+    87	        _;
+    88	        _locked = 1;
+    89	    }
+    90	
+    91	    modifier onlyPayer(uint256 id) {
+    92	        if (_escrows[id].payer != msg.sender) revert NotPayer();
+    93	        _;
+    94	    }
+    95	
+    96	    constructor(address token_) {
+    97	        if (token_ == address(0)) revert ZeroAddress();
+    98	        token = IERC20(token_);
+    99	    }
+   100	
+   101	    /// @notice Total number of escrows ever created (ids are 0-based).
+   102	    function escrowCount() external view returns (uint256) {
+   103	        return _escrows.length;
+   104	    }
+   105	
+   106	    function getEscrow(uint256 id) external view returns (Escrow memory) {
+   107	        return _escrows[id];
+   108	    }
+   109	
+   110	    /// @notice How much tUSD8 is still needed to fully fund an escrow.
+   111	    function remainingToFund(uint256 id) external view returns (uint256) {
+   112	        Escrow storage e = _escrows[id];
+   113	        return e.amount - e.funded;
+   114	    }
+   115	
+   116	    /// @notice Funded tUSD8 not yet released to the payee.
+   117	    function unreleased(uint256 id) external view returns (uint256) {
+   118	        Escrow storage e = _escrows[id];
+   119	        return e.funded - e.released;
+   120	    }
+   121	
+   122	    /// @notice Agree an escrow. The payer funds it afterwards with fund() or fundWithPermit().
+   123	    function createEscrow(address payee, uint256 amount, uint256 deadline, string calldata memo)
+   124	        external
+   125	        returns (uint256 id)
+   126	    {
+   127	        if (payee == address(0)) revert ZeroAddress();
+   128	        if (payee == msg.sender) revert SelfPayment();
+   129	        if (amount == 0) revert ZeroAmount();
+   130	        if (deadline <= block.timestamp) revert DeadlineInPast();
+   131	
+   132	        id = _escrows.length;
+   133	        _escrows.push(
+   134	            Escrow({
+   135	                payer: msg.sender,
+   136	                payee: payee,
+   137	                amount: amount,
+   138	                funded: 0,
+   139	                released: 0,
+   140	                deadline: deadline,
+   141	                memo: memo,
+   142	                status: Status.Created
+   143	            })
+   144	        );
+   145	        emit EscrowCreated(id, msg.sender, payee, amount, deadline, memo);
+   146	    }
+   147	
+   148	    /// @notice Lock tUSD8 into an escrow. The payer must approve() the contract first.
+   149	    ///         Partial funding is allowed; the escrow activates once fully funded.
+   150	    function fund(uint256 id, uint256 amount) external nonReentrant onlyPayer(id) {
+   151	        _fund(id, amount);
+   152	    }
+   153	
+   154	    /// @notice Fund in a single transaction: EIP-2612 permit + fund.
+   155	    /// @dev The permit sets the allowance to exactly `amount` (standard permit
+   156	    ///      semantics — it does not add to an existing allowance). Use fund()
+   157	    ///      if you already approved a larger allowance you want to keep.
+   158	    ///      Lint note: the `permit` call below precedes the events emitted by
+   159	    ///      `_fund`. That is safe here — `permit` is called on the immutable
+   160	    ///      tUSD8 token, a plain ERC20Permit with no callbacks, so it cannot
+   161	    ///      re-enter this contract; and the nonReentrant lock is already set
+   162	    ///      by the modifier before this body runs.
+   163	    function fundWithPermit(uint256 id, uint256 amount, uint256 permitDeadline, uint8 v, bytes32 r, bytes32 s)
+   164	        external
+   165	        nonReentrant
+   166	        onlyPayer(id)
+   167	    {
+   168	        IERC20Permit(address(token)).permit(msg.sender, address(this), amount, permitDeadline, v, r, s);
+   169	        _fund(id, amount);
+   170	    }
+   171	
+   172	    function _fund(uint256 id, uint256 amount) internal {
+   173	        Escrow storage e = _escrows[id];
+   174	        if (e.status != Status.Created && e.status != Status.Active) revert NotActive();
+   175	        if (amount == 0) revert ZeroAmount();
+   176	        if (e.funded + amount > e.amount) revert OverFund();
+   177	
+   178	        // Checks-effects-interactions: all state changes and events happen
+   179	        // before the token call. (A revert in the token call rolls the
+   180	        // whole transaction back, events included.)
+   181	        e.funded += amount;
+   182	        bool activated = false;
+   183	        if (e.funded == e.amount && e.status == Status.Created) {
+   184	            e.status = Status.Active;
+   185	            activated = true;
+   186	        }
+   187	        emit Funded(id, msg.sender, amount, e.funded);
+   188	        if (activated) {
+   189	            emit EscrowActivated(id);
+   190	        }
+   191	        if (!token.transferFrom(msg.sender, address(this), amount)) revert TransferFailed();
+   192	    }
+   193	
+   194	    /// @notice Release a slice of the locked funds to the payee (milestone accepted).
+   195	    function release(uint256 id, uint256 amount) external nonReentrant onlyPayer(id) {
+   196	        _release(id, amount);
+   197	    }
+   198	
+   199	    /// @notice Release everything still locked to the payee.
+   200	    function releaseAll(uint256 id) external nonReentrant onlyPayer(id) {
+   201	        Escrow storage e = _escrows[id];
+   202	        _release(id, e.funded - e.released);
+   203	    }
+   204	
+   205	    function _release(uint256 id, uint256 amount) internal {
+   206	        Escrow storage e = _escrows[id];
+   207	        if (e.status != Status.Active) revert NotActive();
+   208	        if (amount == 0) revert ZeroAmount();
+   209	        if (e.released + amount > e.funded) revert OverRelease();
+   210	
+   211	        e.released += amount;
+   212	        bool completed = false;
+   213	        if (e.released == e.funded) {
+   214	            e.status = Status.Completed;
+   215	            completed = true;
+   216	        }
+   217	        emit Released(id, e.payee, amount, e.released);
+   218	        if (completed) {
+   219	            emit EscrowCompleted(id);
+   220	        }
+   221	        if (!token.transfer(e.payee, amount)) revert TransferFailed();
+   222	    }
+   223	
+   224	    /// @notice Cancel before any release. Any funded amount returns to the payer.
+   225	    function cancel(uint256 id) external nonReentrant onlyPayer(id) {
+   226	        Escrow storage e = _escrows[id];
+   227	        if (e.status != Status.Created && e.status != Status.Active) revert NotActive();
+   228	        if (e.released > 0) revert AlreadyReleased();
+   229	
+   230	        uint256 refundAmount = e.funded;
+   231	        e.status = Status.Cancelled;
+   232	        emit Cancelled(id, msg.sender);
+   233	        if (refundAmount > 0) {
+   234	            emit Refunded(id, msg.sender, refundAmount);
+   235	            if (!token.transfer(msg.sender, refundAmount)) revert TransferFailed();
+   236	        }
+   237	    }
+   238	
+   239	    /// @notice After the deadline, return the unreleased balance to the payer.
+   240	    ///         Callable by anyone (payer or payee) so funds never get stuck.
+   241	    function refund(uint256 id) external nonReentrant {
+   242	        Escrow storage e = _escrows[id];
+   243	        if (e.status != Status.Created && e.status != Status.Active) revert NotActive();
+   244	        if (block.timestamp <= e.deadline) revert NotRefundable();
+   245	        uint256 refundAmount = e.funded - e.released;
+   246	        if (refundAmount == 0) revert NotRefundable();
+   247	
+   248	        e.status = Status.Refunded;
+   249	        emit Refunded(id, e.payer, refundAmount);
+   250	        if (!token.transfer(e.payer, refundAmount)) revert TransferFailed();
+   251	    }
+   252	}
+
+**Inspecting Forge path deps**
+exec
+/bin/bash -lc "git status --short; rg --files --hidden -g '*solc*' -g '*forge*' -g '*EscrowPay*.json' -g '*lock*' -g '"'!node_modules/**'"' -g '"'!.git/**'"'; ls -la contracts/lib /home/hatch/.svm /usr/local/bin/forge /tmp 2>/dev/null" in /home/hatch/workspace/aevum-builder
+exec
+/bin/bash -lc "ls -la; ls -la contracts; ls -la /home/hatch/.foundry/bin; nl -ba contracts/src/MockUSD8.sol; nl -ba contracts/script/Deploy.s.sol; rg -n 'forge|fork|permit|deadline|cancel|unreleased|tUSD8' README* .github contracts --glob '"'!contracts/lib/**'"'" in /home/hatch/workspace/aevum-builder
+ exited 2 in 692ms:
+total 28
+drwxrws--- 1 root nogroup  240 Nov 29 04:43 .
+drwxrws--- 1 root nogroup 2938 Nov 29 04:31 ..
+dr-xr-xr-x 2 root root      40 Nov 29 04:43 .agents
+dr-xr-xr-x 2 root root      40 Nov 29 04:43 .aws
+dr-xr-xr-x 2 root root      40 Nov 29 04:43 .codex
+drwxrws--- 1 root nogroup  122 Nov 29 04:35 .git
+-rw-rw---- 1 root nogroup  109 Nov 29 04:31 .gitignore
+-rw-rw---- 1 root nogroup  158 Nov 29 04:35 .gitmodules
+-rw-rw---- 1 root nogroup 1067 Nov 29 04:35 LICENSE
+-rw-rw---- 1 root nogroup 6544 Nov 29 04:35 README.md
+drwxrws--- 1 root nogroup   34 Nov 29 04:42 broadcast
+drwxrws--- 1 root nogroup   84 Nov 29 04:42 cache
+drwxrws--- 1 root nogroup   38 Nov 29 04:36 contracts
+drwxrws--- 1 root nogroup   50 Nov 29 04:42 docs
+drwxrws--- 1 root nogroup   14 Nov 29 04:36 examples
+-rw-rw---- 1 root nogroup  151 Nov 29 04:35 foundry.lock
+-rw-rw---- 1 root nogroup  280 Nov 29 04:31 foundry.toml
+drwxrws--- 1 root nogroup   50 Nov 29 04:36 web
+total 0
+drwxrws--- 1 root nogroup   38 Nov 29 04:36 .
+drwxrws--- 1 root nogroup  240 Nov 29 04:43 ..
+drwxrws--- 1 root nogroup   44 Nov 29 04:31 lib
+drwxrws--- 1 root nogroup 1112 Nov 29 04:36 out
+drwxrws--- 1 root nogroup   58 Nov 29 04:34 script
+drwxrws--- 1 root nogroup   50 Nov 29 04:34 src
+drwxrws--- 1 root nogroup   68 Nov 29 04:35 test
+total 6596
+drwxrws--- 1 root nogroup      68 Nov 20 05:44 .
+drwxrws--- 1 root nogroup      42 Nov 20 05:45 ..
+lrwxrwxrwx 1 root nogroup      62 Nov 20 05:44 anvil -> /home/hatch/.foundry/versions/foundry-rs/foundry/v1.10.0/anvil
+lrwxrwxrwx 1 root nogroup      61 Nov 20 05:44 cast -> /home/hatch/.foundry/versions/foundry-rs/foundry/v1.10.0/cast
+lrwxrwxrwx 1 root nogroup      63 Nov 20 05:44 chisel -> /home/hatch/.foundry/versions/foundry-rs/foundry/v1.10.0/chisel
+lrwxrwxrwx 1 root nogroup      62 Nov 20 05:44 forge -> /home/hatch/.foundry/versions/foundry-rs/foundry/v1.10.0/forge
+-rwxrwx--- 1 root nogroup 6732464 Nov 20 05:43 foundryup
+lrwxrwxrwx 1 root nogroup      62 Nov 20 05:44 solar -> /home/hatch/.foundry/versions/foundry-rs/foundry/v1.10.0/solar
+     1	// SPDX-License-Identifier: MIT
+     2	pragma solidity ^0.8.26;
+     3	
+     4	import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+     5	import {ERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
+     6	
+     7	/// @notice TEST-ONLY mock of tUSD8: 6 decimals, EIP-2612 permit, free mint.
+     8	///         Never deployed on Aevum testnet — the real tUSD8 is already there
+     9	///         at 0x456569838f1d43009A91ebA4263147Afd7233483.
+    10	contract MockUSD8 is ERC20, ERC20Permit {
+    11	    constructor() ERC20("Mock tUSD8", "tUSD8") ERC20Permit("Mock tUSD8") {}
+    12	
+    13	    function decimals() public pure override returns (uint8) {
+    14	        return 6;
+    15	    }
+    16	
+    17	    function mint(address to, uint256 amount) external {
+    18	        _mint(to, amount);
+    19	    }
+    20	}
+     1	// SPDX-License-Identifier: MIT
+     2	pragma solidity ^0.8.26;
+     3	
+     4	import {Script, console} from "forge-std/Script.sol";
+     5	import {EscrowPay} from "../src/EscrowPay.sol";
+     6	
+     7	/// @notice Deploy EscrowPay to Aevum testnet (chain 44005).
+     8	///         tUSD8 on Aevum testnet: 0x456569838f1d43009A91ebA4263147Afd7233483
+     9	///         Usage (keystore, never paste a raw key):
+    10	///           cast wallet import aevum-deployer --interactive
+    11	///           forge script contracts/script/Deploy.s.sol --rpc-url https://rpc-test.qday.info \
+    12	///             --account aevum-deployer --sender <addr> --legacy --broadcast
+    13	contract Deploy is Script {
+    14	    function run() external returns (EscrowPay escrow) {
+    15	        address tusd8 = vm.envOr("TUSD8", address(0x456569838f1d43009A91ebA4263147Afd7233483));
+    16	        vm.startBroadcast();
+    17	        escrow = new EscrowPay(tusd8);
+    18	        vm.stopBroadcast();
+    19	        console.log("EscrowPay deployed at:", address(escrow));
+    20	        console.log("token (tUSD8):", tusd8);
+    21	    }
+    22	}
+contracts/script/Deploy.s.sol:4:import {Script, console} from "forge-std/Script.sol";
+contracts/script/Deploy.s.sol:8:///         tUSD8 on Aevum testnet: 0x456569838f1d43009A91ebA4263147Afd7233483
+contracts/script/Deploy.s.sol:11:///           forge script contracts/script/Deploy.s.sol --rpc-url https://rpc-test.qday.info \
+contracts/script/Deploy.s.sol:20:        console.log("token (tUSD8):", tusd8);
+contracts/script/DeployLocal.s.sol:4:import {Script, console} from "forge-std/Script.sol";
+contracts/script/DeployLocal.s.sol:9:///         Usage: anvil --hardfork shanghai (port 8545), then
+contracts/script/DeployLocal.s.sol:10:///           forge script contracts/script/DeployLocal.s.sol --rpc-url http://127.0.0.1:8545 \
+contracts/test/EscrowPayFork.t.sol:4:import {Test} from "forge-std/Test.sol";
+contracts/test/EscrowPayFork.t.sol:7:/// @notice Fork tests against the REAL tUSD8 on Aevum testnet (chain 44005).
+contracts/test/EscrowPayFork.t.sol:8:///         Run explicitly: AEVUM_RPC_URL=https://rpc-test.qday.info forge test --match-contract EscrowPayForkTest
+contracts/test/EscrowPayFork.t.sol:19:    uint256 constant AMOUNT = 5_000_000; // 5 tUSD8 — the Discord faucet amount
+contracts/test/EscrowPayFork.t.sol:20:    uint256 deadline;
+contracts/test/EscrowPayFork.t.sol:27:        deadline = block.timestamp + 7 days;
+contracts/test/EscrowPayFork.t.sol:29:        // Give the payer real tUSD8 on the fork (faucet-sized balance).
+contracts/test/EscrowPayFork.t.sol:37:        uint256 id = escrow.createEscrow(payee, AMOUNT, deadline, "Fork test: logo design");
+contracts/test/EscrowPayFork.t.sol:56:        uint256 id = escrow.createEscrow(payee, AMOUNT, deadline, "Fork test: permit funding");
+contracts/test/EscrowPayFork.t.sol:58:        uint256 permitDeadline = block.timestamp + 1 hours;
+contracts/test/EscrowPayFork.t.sol:62:                keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)"),
+contracts/test/EscrowPayFork.t.sol:67:                permitDeadline
+contracts/test/EscrowPayFork.t.sol:74:        escrow.fundWithPermit(id, AMOUNT, permitDeadline, v, r, s);
+contracts/test/EscrowPay.t.sol:4:import {Test} from "forge-std/Test.sol";
+contracts/test/EscrowPay.t.sol:72:    uint256 constant AMOUNT = 100_000_000; // 100 tUSD8 (6 decimals)
+contracts/test/EscrowPay.t.sol:73:    uint256 deadline;
+contracts/test/EscrowPay.t.sol:76:        uint256 indexed id, address indexed payer, address indexed payee, uint256 amount, uint256 deadline, string memo
+contracts/test/EscrowPay.t.sol:90:        token.mint(payer, 10_000_000_000); // 10,000 tUSD8
+contracts/test/EscrowPay.t.sol:91:        deadline = block.timestamp + 7 days;
+contracts/test/EscrowPay.t.sol:98:        id = escrow.createEscrow(payee, AMOUNT, deadline, "Landing page build");
+contracts/test/EscrowPay.t.sol:110:        emit EscrowCreated(0, payer, payee, AMOUNT, deadline, "Landing page build");
+contracts/test/EscrowPay.t.sol:112:        uint256 id = escrow.createEscrow(payee, AMOUNT, deadline, "Landing page build");
+contracts/test/EscrowPay.t.sol:121:        assertEq(e.deadline, deadline);
+contracts/test/EscrowPay.t.sol:129:        escrow.createEscrow(address(0), AMOUNT, deadline, "x");
+contracts/test/EscrowPay.t.sol:133:        escrow.createEscrow(payer, AMOUNT, deadline, "x");
+contracts/test/EscrowPay.t.sol:137:        escrow.createEscrow(payee, 0, deadline, "x");
+contracts/test/EscrowPay.t.sol:185:        uint256 permitDeadline = block.timestamp + 1 hours;
+contracts/test/EscrowPay.t.sol:186:        (uint8 v, bytes32 r, bytes32 s) = _signPermit(payerKey, address(token), payer, address(escrow), AMOUNT, permitDeadline);
+contracts/test/EscrowPay.t.sol:189:        escrow.fundWithPermit(id, AMOUNT, permitDeadline, v, r, s);
+contracts/test/EscrowPay.t.sol:198:        uint256 permitDeadline = block.timestamp - 1; // already expired
+contracts/test/EscrowPay.t.sol:199:        (uint8 v, bytes32 r, bytes32 s) = _signPermit(payerKey, address(token), payer, address(escrow), AMOUNT, permitDeadline);
+contracts/test/EscrowPay.t.sol:202:        escrow.fundWithPermit(id, AMOUNT, permitDeadline, v, r, s);
+contracts/test/EscrowPay.t.sol:213:                keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)"),
+contracts/test/EscrowPay.t.sol:236:        assertEq(escrow.unreleased(id), 70_000_000);
+contracts/test/EscrowPay.t.sol:290:    // ---- cancel / refund ----
+contracts/test/EscrowPay.t.sol:295:        escrow.cancel(id);
+contracts/test/EscrowPay.t.sol:306:        escrow.cancel(id);
+contracts/test/EscrowPay.t.sol:318:        escrow.cancel(id);
+contracts/test/EscrowPay.t.sol:332:        vm.warp(deadline + 1);
+contracts/test/EscrowPay.t.sol:345:        vm.warp(deadline + 1);
+contracts/test/EscrowPay.t.sol:362:        uint256 id = escrow2.createEscrow(payee, AMOUNT, deadline, "attack fund");
+contracts/test/EscrowPay.t.sol:381:        uint256 id = escrow2.createEscrow(payee, AMOUNT, deadline, "attack release");
+contracts/src/MockUSD8.sol:7:/// @notice TEST-ONLY mock of tUSD8: 6 decimals, EIP-2612 permit, free mint.
+contracts/src/MockUSD8.sol:8:///         Never deployed on Aevum testnet — the real tUSD8 is already there
+contracts/src/MockUSD8.sol:11:    constructor() ERC20("Mock tUSD8", "tUSD8") ERC20Permit("Mock tUSD8") {}
+contracts/src/EscrowPay.sol:4:/// @title EscrowPay — milestone escrow for work paid in tUSD8 on QDay Aevum testnet
+contracts/src/EscrowPay.sol:5:/// @notice A payer locks tUSD8 for a payee. The payer releases it in slices as
+contracts/src/EscrowPay.sol:6:///         milestones are accepted, can cancel before any release, and any
+contracts/src/EscrowPay.sol:7:///         unreleased balance is refundable after the deadline.
+contracts/src/EscrowPay.sol:21:    function permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external;
+contracts/src/EscrowPay.sol:33:        Cancelled, // cancelled by the payer before any release
+contracts/src/EscrowPay.sol:34:        Refunded // unreleased balance returned to the payer after the deadline
+contracts/src/EscrowPay.sol:40:        uint256 amount; // total agreed amount, 6 decimals (tUSD8)
+contracts/src/EscrowPay.sol:41:        uint256 funded; // tUSD8 actually locked in the contract
+contracts/src/EscrowPay.sol:42:        uint256 released; // tUSD8 already paid out to the payee
+contracts/src/EscrowPay.sol:43:        uint256 deadline; // unix timestamp; unreleased balance refundable after this
+contracts/src/EscrowPay.sol:51:    // NOTE FOR REVIEWERS: forge's linter flags `reentrancy-no-eth` here because
+contracts/src/EscrowPay.sol:57:    // `block.timestamp` is used only for day-scale deadlines, where the
+contracts/src/EscrowPay.sol:62:        uint256 indexed id, address indexed payer, address indexed payee, uint256 amount, uint256 deadline, string memo
+contracts/src/EscrowPay.sol:110:    /// @notice How much tUSD8 is still needed to fully fund an escrow.
+contracts/src/EscrowPay.sol:116:    /// @notice Funded tUSD8 not yet released to the payee.
+contracts/src/EscrowPay.sol:117:    function unreleased(uint256 id) external view returns (uint256) {
+contracts/src/EscrowPay.sol:123:    function createEscrow(address payee, uint256 amount, uint256 deadline, string calldata memo)
+contracts/src/EscrowPay.sol:130:        if (deadline <= block.timestamp) revert DeadlineInPast();
+contracts/src/EscrowPay.sol:140:                deadline: deadline,
+contracts/src/EscrowPay.sol:145:        emit EscrowCreated(id, msg.sender, payee, amount, deadline, memo);
+contracts/src/EscrowPay.sol:148:    /// @notice Lock tUSD8 into an escrow. The payer must approve() the contract first.
+contracts/src/EscrowPay.sol:154:    /// @notice Fund in a single transaction: EIP-2612 permit + fund.
+contracts/src/EscrowPay.sol:155:    /// @dev The permit sets the allowance to exactly `amount` (standard permit
+contracts/src/EscrowPay.sol:158:    ///      Lint note: the `permit` call below precedes the events emitted by
+contracts/src/EscrowPay.sol:159:    ///      `_fund`. That is safe here — `permit` is called on the immutable
+contracts/src/EscrowPay.sol:160:    ///      tUSD8 token, a plain ERC20Permit with no callbacks, so it cannot
+contracts/src/EscrowPay.sol:163:    function fundWithPermit(uint256 id, uint256 amount, uint256 permitDeadline, uint8 v, bytes32 r, bytes32 s)
+contracts/src/EscrowPay.sol:168:        IERC20Permit(address(token)).permit(msg.sender, address(this), amount, permitDeadline, v, r, s);
+contracts/src/EscrowPay.sol:225:    function cancel(uint256 id) external nonReentrant onlyPayer(id) {
+contracts/src/EscrowPay.sol:239:    /// @notice After the deadline, return the unreleased balance to the payer.
+contracts/src/EscrowPay.sol:244:        if (block.timestamp <= e.deadline) revert NotRefundable();
+rg: .github: No such file or directory (os error 2)
+README.md:1:# EscrowPay — Milestone escrow for work paid in tUSD8 on Aevum
+README.md:8:see: the payer locks **tUSD8** (QDay's test stablecoin) for a job, releases it in
+README.md:9:slices as milestones are accepted, and any unreleased balance is refundable after
+README.md:10:the deadline. No one can move the money except through the rules in the contract.
+README.md:13:  permit) → release per milestone → refund after deadline if work stalls.
+README.md:17:- **Tests:** 20+ unit tests (incl. reentrancy-attack proofs) + fork tests against
+README.md:18:  the real tUSD8.
+README.md:25:| tUSD8 | [`0x456569838f1d43009A91ebA4263147Afd7233483`](https://explorer-test.qday.info/address/0x456569838f1d43009A91ebA4263147Afd7233483) |
+README.md:35:  │  createEscrow(payee, amount, deadline, memo)                     │
+README.md:37:  │  fund()  ··· tUSD8 transferFrom ···  locked in contract         │
+README.md:38:  │  ──────────── (or fundWithPermit: permit + fund in one tx) ────>│
+README.md:39:  │  release(30%) ── milestone 1 accepted ──> tUSD8 ──────────────> │
+README.md:40:  │  release(70%) ── milestone 2 accepted ──> tUSD8 ──────────────> │
+README.md:41:  │  cancel() before any release ── full refund to payer            │
+README.md:42:  │  refund() after deadline ── unreleased balance back to payer    │
+README.md:47:- Only the payer can fund, release, or cancel. Anyone can trigger a refund after
+README.md:48:  the deadline, so funds never get stuck.
+README.md:51:- Cancel is only possible before the first release; after that, the deadline refund
+README.md:60:contracts/src/MockUSD8.sol    TEST-ONLY 6-decimal permit token for local tests.
+README.md:62:contracts/test/EscrowPayFork.t.sol  Fork tests vs the real tUSD8 (needs --fork-url).
+README.md:70:Tech: Solidity 0.8.26, Foundry, OpenZeppelin (ERC20 + EIP-2612 permit, used only
+README.md:78:# 1. Tools: Foundry (forge/cast/anvil) + Node 22+
+README.md:80:forge install
+README.md:83:forge test
+README.md:85:# 4. Fork tests against the real tUSD8 (needs network)
+README.md:86:AEVUM_RPC_URL=https://rpc-test.qday.info forge test --match-contract EscrowPayForkTest
+README.md:89:anvil --hardfork shanghai
+README.md:90:forge script contracts/script/DeployLocal.s.sol --rpc-url http://127.0.0.1:8545 \
+README.md:100:forge script contracts/script/Deploy.s.sol --rpc-url https://rpc-test.qday.info \
+README.md:122:- No dispute arbitration: after a partial release the only exit is the deadline
+
+ exited 2 in 5488ms:
+A  .gitmodules
+AM contracts/lib/openzeppelin-contracts
+?? .gitignore
+?? LICENSE
+?? README.md
+?? cache/
+?? contracts/script/
+?? contracts/src/
+?? contracts/test/
+?? docs/
+?? examples/
+?? foundry.lock
+?? foundry.toml
+?? web/
+cache/DeployLocal.s.sol/31337/run-latest.json.recovery.lock
+foundry.lock
+/tmp:
+total 2292
+drwxrwxrwt 26 root root    1280 Nov 29 04:43 .
+drwxr-xr-x  1 root root      32 Jan  1  1970 ..
+drwxrwxrwt  2 root root      40 Nov 29 02:43 .ICE-unix
+drwxrwxrwt  2 root root      40 Nov 29 02:43 .X11-unix
+drwxrwxrwt  2 root root      40 Nov 29 02:43 .XIM-unix
+dr-xr-xr-x  2 root root      40 Nov 29 04:43 .agents
+dr-xr-xr-x  2 root root      40 Nov 29 04:43 .aws
+dr-xr-xr-x  2 root root      40 Nov 29 04:43 .codex
+drwxrwxrwt  2 root root      40 Nov 29 02:43 .font-unix
+dr-xr-xr-x  2 root root      40 Nov 29 04:43 .git
+-rw-rw----  1 root root    7050 Nov 29 04:42 aevum-anvil.log
+-rw-rw----  1 root root    3113 Nov 29 04:38 aevum-anvil2.log
+-rw-rw----  1 root root  114889 Nov 29 04:41 aevum-anvil3.log
+-rw-rw----  1 root root    1175 Nov 29 04:42 aevum-deploy-out.txt
+-rw-rw----  1 root root     506 Nov 29 04:42 aevum-smoke-out.txt
+-rw-rw----  1 root root    2269 Nov 29 04:42 aevum-smoke.sh
+-rw-rw----  1 root root   22188 Nov 29 04:08 build_refresh.py
+-rw-rw----  1 root root   33764 Nov 29 04:14 build_solo_lab.py
+drwx------  2 root root      40 Nov 29 04:25 code-video-hf-cache
+drwx------  3 root root      80 Nov 29 04:25 code-video-hf-history
+drwxrwx--- 17 root root     360 Nov 29 04:43 codex-bwrap-synthetic-mount-targets-0
+d---------  2 root root      40 Nov 29 04:43 codex-daemon-0
+-rw-rw----  1 root root    3947 Nov 29 03:55 create_md2gzh_corpus.py
+-rw-------  1 root root  112757 Nov 29 04:39 duel-body-_aiwrqu4.json
+drwxrwx---  2 root root     300 Nov 29 04:04 gumroad-refresh-sources
+-rw-------  1 root root  104795 Nov 29 04:39 jarvis-tool-output-4FD7xW.json
+-rw-------  1 root root  207070 Nov 29 04:17 jarvis-tool-output-7rLSRq.json
+-rw-------  1 root root  213410 Nov 29 04:38 jarvis-tool-output-uryh1S.json
+-rw-------  1 root root      33 Nov 29 02:47 jisou-test-token-2l4oriwn
+-rw-------  1 root root      33 Nov 29 03:28 jisou-test-token-7y_frskv
+-rw-------  1 root root      33 Nov 29 02:45 jisou-test-token-87u80o2y
+-rw-------  1 root root      33 Nov 29 02:48 jisou-test-token-9a2unb6v
+-rw-------  1 root root      33 Nov 29 02:48 jisou-test-token-ep8hsz_q
+-rw-------  1 root root      33 Nov 29 03:03 jisou-test-token-kycn21x3
+-rw-------  1 root root      33 Nov 29 04:32 jisou-test-token-qp3_lasy
+-rw-------  1 root root      33 Nov 29 02:47 jisou-test-token-u1imxjbd
+-rw-------  1 root root      33 Nov 29 03:03 jisou-test-token-uctqpz_e
+-rw-------  1 root root      33 Nov 29 03:28 jisou-test-token-vbmw_1p4
+-rw-------  1 root root      33 Nov 29 02:45 jisou-test-token-vumad6uh
+-rw-rw----  1 root root 1249164 Nov 29 04:02 mf-comps.json
+-rw-rw----  1 root root     237 Nov 29 04:02 mf-comps2.json
+-rw-rw----  1 root root    1638 Nov 29 04:04 mf-scan-1201.py
+-rw-rw----  1 root root       0 Nov 29 04:05 near-err.txt
+drwxrwx---  3 root root      60 Nov 29 04:18 node-compile-cache
+drwxrwx---  6 root root     240 Nov 29 02:46 piaojia-v010-baseline
+-rw-rw----  1 root root   99625 Nov 29 02:53 piaojia-v02-20261129.bundle
+drwx------  9 root root     320 Nov 29 02:53 piaojia-v02-checkpoint-_1vf1rz6
+-rw-rw----  1 root root      36 Nov 29 02:52 piaojia-v02-checkpoint-path
+drwx------  5 root root     120 Nov 29 02:53 piaojia-v02-installed-eunolbti
+drwxrwx---  2 root root      60 Nov 29 02:50 piaojia-v02-wheels
+drwx------  2 root root      40 Nov 29 04:13 pulse-PKdhtXMmr18n
+drwx------  5 root root     120 Nov 29 02:54 pytest-of-root
+-rw-rw----  1 root root   11873 Nov 29 04:40 rawtx.txt
+-rw-rw----  1 root root      43 Nov 29 04:13 serve.log
+-rw-rw----  1 root root   25193 Nov 29 04:13 shot-boss.err
+-rw-rw----  1 root root   15656 Nov 29 04:13 shot-build.err
+-rw-rw----  1 root root    4110 Nov 29 04:13 shot-title.err
+-rw-rw----  1 root root    2433 Nov 29 04:13 shot-win.err
+-rw-rw----  1 root root      31 Nov 29 04:05 tm-err.txt
+-rw-rw----  1 root root    3233 Nov 29 04:25 vessel_round9_resume12.py
+drwx------  3 root root      60 Nov 29 04:43 xianyu-169-cache
+drwxrwx---  3 root root      60 Nov 29 04:42 xianyu-169-lo
+drwxrwx---  3 root root      60 Nov 29 04:43 xianyu-169-lo2
+drwxrwx---  2 root root      40 Nov 29 04:42 xianyu-169-recalc
+
+contracts/lib:
+total 0
+drwxrws--- 1 root nogroup  44 Nov 29 04:31 .
+drwxrws--- 1 root nogroup  38 Nov 29 04:36 ..
+drwxrws--- 1 root nogroup 880 Nov 29 04:35 openzeppelin-contracts
+
+**Checking Forge std mapping**
+exec
+/bin/bash -lc '/home/hatch/.foundry/bin/forge test --match-contract EscrowPayTest -vv' in /home/hatch/workspace/aevum-builder
+exec
+/bin/bash -lc "cat foundry.lock .gitmodules; ls -la /home/hatch/.foundry; python3 - <<'PY'
+import json
+p='contracts/out/EscrowPay.sol/EscrowPay.json'
+a=json.load(open(p))
+print('artifact keys:',list(a))
+m=a.get('metadata',{})
+if isinstance(m,str): m=json.loads(m)
+print('compiler:',m.get('compiler'))
+print('settings:',m.get('settings'))
+print('runtime length:',len(a['deployedBytecode']['object'])//2)
+PY" in /home/hatch/workspace/aevum-builder
+exec
+/bin/bash -lc "curl --max-time 15 -sS https://rpc-test.qday.info -H 'Content-Type: application/json' --data '{\"jsonrpc\":\"2.0\",\"method\":\"eth_chainId\",\"params\":[],\"id\":1}'" in /home/hatch/workspace/aevum-builder
+ exited 7 in 229ms:
+curl: (7) Failed to connect to hatch-egress-proxy port 3128 after 1 ms: Couldn't connect to server
+
+ succeeded in 391ms:
+{
+  "contracts/lib/openzeppelin-contracts": {
+    "tag": {
+      "name": "v5.4.0",
+      "rev": "c64a1edb67b6e3f4a15cca8909c9482ad33a02b0"
+    }
+  }
+}
+[submodule "contracts/lib/openzeppelin-contracts"]
+	path = contracts/lib/openzeppelin-contracts
+	url = https://github.com/OpenZeppelin/openzeppelin-contracts
+total 0
+drwxrws--- 1 root nogroup   42 Nov 20 05:45 .
+drwxrws--- 1 root nogroup 1022 Nov 28 22:25 ..
+drwxrws--- 1 root nogroup   68 Nov 20 05:44 bin
+drwxrws--- 1 root nogroup   26 Nov 29 04:37 cache
+drwxrws--- 1 root nogroup    6 Nov 20 05:43 share
+drwxrws--- 1 root nogroup   20 Nov 20 05:44 versions
+artifact keys: ['abi', 'bytecode', 'deployedBytecode', 'methodIdentifiers', 'rawMetadata', 'metadata', 'id']
+compiler: {'version': '0.8.26+commit.8a97fa7a'}
+settings: {'remappings': ['@openzeppelin/contracts/=contracts/lib/openzeppelin-contracts/contracts/', 'erc4626-tests/=contracts/lib/openzeppelin-contracts/lib/erc4626-tests/', 'forge-std/=contracts/lib/openzeppelin-contracts/lib/forge-std/src/', 'halmos-cheatcodes/=contracts/lib/openzeppelin-contracts/lib/halmos-cheatcodes/src/', 'openzeppelin-contracts/=contracts/lib/openzeppelin-contracts/'], 'optimizer': {'enabled': True, 'runs': 200}, 'metadata': {'bytecodeHash': 'ipfs'}, 'compilationTarget': {'contracts/src/EscrowPay.sol': 'EscrowPay'}, 'evmVersion': 'shanghai', 'libraries': {}}
+runtime length: 5610
+
+ succeeded in 8920ms:
+Compiling 6 files with Solc 0.8.26
+Solc 0.8.26 finished in 5.39s
+Compiler run successful!
+
+Ran 17 tests for contracts/test/EscrowPay.t.sol:EscrowPayTest
+[PASS] testCancelAfterReleaseReverts() (gas: 428128)
+[PASS] testCancelPartiallyFundedRefunds() (gas: 401001)
+[PASS] testCancelUnfunded() (gas: 277288)
+[PASS] testCreateEscrow() (gas: 231083)
+[PASS] testCreateReverts() (gas: 114505)
+[PASS] testFundPartialThenFull() (gas: 474982)
+[PASS] testFundReverts() (gas: 443405)
+[PASS] testFundWithPermit() (gas: 418912)
+[PASS] testFundWithPermitExpiredSignatureReverts() (gas: 242495)
+[PASS] testFuzzReleaseNeverExceedsFunded(uint96) (runs: 256, μ: 428074, ~: 429597)
+[PASS] testReentrancyOnFundBlocked() (gas: 2424370)
+[PASS] testReentrancyOnReleaseBlocked() (gas: 2518289)
+[PASS] testRefundAfterDeadline() (gas: 408606)
+[PASS] testRefundAfterPartialRelease() (gas: 466372)
+[PASS] testRefundBeforeDeadlineReverts() (gas: 331791)
+[PASS] testReleasePartialThenAll() (gas: 585439)
+[PASS] testReleaseReverts() (gas: 566951)
+Suite result: ok. 17 passed; 0 failed; 0 skipped; finished in 123.54ms (81.70ms CPU time)
+
+Ran 1 test suite in 180.63ms (123.54ms CPU time): 17 tests passed, 0 failed, 0 skipped (17 total tests)
+
+**Checking current status**
+codex
+The guard runs before every token call, including `permit`. The permit path does call the token before `_fund` checks or updates state, so it does not strictly follow checks-effects-interactions, but the lock prevents reentry into the money-moving functions.
+
+I also found a permit front-running denial of service and a mismatch between the balance getters and funds held after refund/cancel. I’m checking reproducible cases and test gaps. The RPC is unreachable from this environment, so I can’t verify the live token here.
+exec
+/bin/bash -lc "ls -la /home/hatch/.svm /home/hatch/.local/share/svm 2>/dev/null; rg -n 'solc|forge-std' cache/solidity-files-cache.json | head -c 1000; nl -ba foundry.toml; nl -ba README.md | sed -n '43,56p;116,128p'" in /home/hatch/workspace/aevum-builder
+ succeeded in 165ms:
+/home/hatch/.local/share/svm:
+total 0
+drwxrws--- 1 root nogroup  54 Nov 29 04:36 .
+drwxrws--- 1 root nogroup 150 Nov 29 00:10 ..
+-rw-rw---- 1 root nogroup   0 Nov 20 05:45 .global-version
+drwxrws--- 1 root nogroup  32 Nov 20 05:45 0.8.24
+drwxrws--- 1 root nogroup  32 Nov 29 04:36 0.8.26
+1:{"_format":"","paths":{"artifacts":"contracts/out","build_infos":"contracts/out/build-info","sources":"contracts/src","tests":"contracts/test","scripts":"contracts/script","libraries":["contracts/lib"]},"files":{"contracts/lib/openzeppelin-contracts/contracts/interfaces/IERC5267.sol":{"lastModificationDate":1795926904328,"contentHash":"b3cbcca16986077c","interfaceReprHash":"379495e3b5218ac9","sourceName":"contracts/lib/openzeppelin-contracts/contracts/interfaces/IERC5267.sol","imports":[],"versionRequirement":">=0.4.16","artifacts":{"IERC5267":{"0.8.26":{"default":{"path":"IERC5267.sol/IERC5267.json","build_id":"6ffea12a72a33b14"}}}},"seenByCompiler":true},"contracts/lib/openzeppelin-contracts/contracts/interfaces/draft-IERC6093.sol":{"lastModificationDate":1795926904329,"contentHash":"9c740010cc7bb5db","interfaceReprHash":"58cef27a93bb6ad6","sourceName":"contracts/lib/openzeppelin-contracts/contracts/interfaces/draft-IERC6093.sol","imports":[],"versionRequirement":">=0.8.4","artifac     1	[profile.default]
+     2	src = "contracts/src"
+     3	out = "contracts/out"
+     4	libs = ["contracts/lib"]
+     5	test = "contracts/test"
+     6	script = "contracts/script"
+     7	evm_version = "shanghai"
+     8	optimizer = true
+     9	optimizer_runs = 200
+    10	solc_version = "0.8.26"
+    11	
+    12	[rpc_endpoints]
+    13	aevum = "https://rpc-test.qday.info"
+    43	```
+    44	
+    45	Rules, enforced on-chain:
+    46	
+    47	- Only the payer can fund, release, or cancel. Anyone can trigger a refund after
+    48	  the deadline, so funds never get stuck.
+    49	- An escrow activates only when fully funded; partial funding is allowed.
+    50	- Releases can never exceed what is funded; a completed escrow cannot be paid twice.
+    51	- Cancel is only possible before the first release; after that, the deadline refund
+    52	  is the exit.
+    53	- Reentrancy guard is storage-based (Aevum is a Shanghai EVM — no transient
+    54	  storage), and every state change happens before the token call.
+    55	
+    56	## Architecture
+   116	## Known limitations (honest notes)
+   117	
+   118	- Prices live in the app, not the contract: the contract never decides what work
+   119	  is worth; the payer does, per escrow.
+   120	- `fundWithPermit` sets the allowance to exactly the funded amount (standard
+   121	  EIP-2612 semantics). If you already approved a larger allowance, use `fund()`.
+   122	- No dispute arbitration: after a partial release the only exit is the deadline
+   123	  refund. A v2 could add a mutually-agreed split.
+   124	- The Aevum explorer's contract verification is not working yet (per QDay docs),
+   125	  so verification is by exact commit + address, not by the explorer's badge.
+   126	
+   127	## References
+   128	
+
+**Writing temporary tests**
+**Creating temporary tests**
+**Implementing temporary review tests**
+exec
+/bin/bash -lc "sed -n '35,80p' contracts/lib/openzeppelin-contracts/contracts/token/ERC20/extensions/ERC20Permit.sol; /home/hatch/.foundry/bin/forge test -vv" in /home/hatch/workspace/aevum-builder
+ exited 1 in 7148ms:
+     * @dev Initializes the {EIP712} domain separator using the `name` parameter, and setting `version` to `"1"`.
+     *
+     * It's a good idea to use the same `name` that is defined as the ERC-20 token name.
+     */
+    constructor(string memory name) EIP712(name, "1") {}
+
+    /// @inheritdoc IERC20Permit
+    function permit(
+        address owner,
+        address spender,
+        uint256 value,
+        uint256 deadline,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) public virtual {
+        if (block.timestamp > deadline) {
+            revert ERC2612ExpiredSignature(deadline);
+        }
+
+        bytes32 structHash = keccak256(abi.encode(PERMIT_TYPEHASH, owner, spender, value, _useNonce(owner), deadline));
+
+        bytes32 hash = _hashTypedDataV4(structHash);
+
+        address signer = ECDSA.recover(hash, v, r, s);
+        if (signer != owner) {
+            revert ERC2612InvalidSigner(signer, owner);
+        }
+
+        _approve(owner, spender, value);
+    }
+
+    /// @inheritdoc IERC20Permit
+    function nonces(address owner) public view virtual override(IERC20Permit, Nonces) returns (uint256) {
+        return super.nonces(owner);
+    }
+
+    /// @inheritdoc IERC20Permit
+    // solhint-disable-next-line func-name-mixedcase
+    function DOMAIN_SEPARATOR() external view virtual returns (bytes32) {
+        return _domainSeparatorV4();
+    }
+}
+Compiling 2 files with Solc 0.8.26
+Solc 0.8.26 finished in 6.08s
+Compiler run successful!
+
+Ran 1 test for contracts/test/EscrowPayFork.t.sol:EscrowPayForkTest
+[FAIL: vm.envString: environment variable "AEVUM_RPC_URL" not found] setUp() (gas: 0)
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; finished in 56.43ms (0.00ns CPU time)
+
+Ran 17 tests for contracts/test/EscrowPay.t.sol:EscrowPayTest
+[PASS] testCancelAfterReleaseReverts() (gas: 428128)
+[PASS] testCancelPartiallyFundedRefunds() (gas: 401001)
+[PASS] testCancelUnfunded() (gas: 277288)
+[PASS] testCreateEscrow() (gas: 231083)
+[PASS] testCreateReverts() (gas: 114505)
+[PASS] testFundPartialThenFull() (gas: 474982)
+[PASS] testFundReverts() (gas: 443405)
+[PASS] testFundWithPermit() (gas: 418912)
+[PASS] testFundWithPermitExpiredSignatureReverts() (gas: 242495)
+[PASS] testFuzzReleaseNeverExceedsFunded(uint96) (runs: 256, μ: 428075, ~: 429597)
+[PASS] testReentrancyOnFundBlocked() (gas: 2424370)
+[PASS] testReentrancyOnReleaseBlocked() (gas: 2518289)
+[PASS] testRefundAfterDeadline() (gas: 408606)
+[PASS] testRefundAfterPartialRelease() (gas: 466372)
+[PASS] testRefundBeforeDeadlineReverts() (gas: 331791)
+[PASS] testReleasePartialThenAll() (gas: 585439)
+[PASS] testReleaseReverts() (gas: 566951)
+Suite result: ok. 17 passed; 0 failed; 0 skipped; finished in 97.18ms (160.03ms CPU time)
+
+Ran 2 test suites in 114.37ms (153.61ms CPU time): 17 tests passed, 1 failed, 0 skipped (18 total tests)
+
+Failing tests:
+Encountered 1 failing test in contracts/test/EscrowPayFork.t.sol:EscrowPayForkTest
+[FAIL: vm.envString: environment variable "AEVUM_RPC_URL" not found] setUp() (gas: 0)
+
+Encountered a total of 1 failing tests, 17 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing test in the debugger
+
+apply patch
+patch: completed
+/home/hatch/workspace/aevum-builder/contracts/test/EscrowPayReview.tmp.t.sol
+diff --git a/contracts/test/EscrowPayReview.tmp.t.sol b/contracts/test/EscrowPayReview.tmp.t.sol
+new file mode 100644
+index 0000000000000000000000000000000000000000..4898928099d358de2c9be9ca1fa0f02782178af3
+--- /dev/null
++++ b/contracts/test/EscrowPayReview.tmp.t.sol
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: MIT
++pragma solidity ^0.8.26;
++import {EscrowPayTest} from "./EscrowPay.t.sol";
++import {EscrowPay} from "../src/EscrowPay.sol";
++import {MockUSD8} from "../src/MockUSD8.sol";
++
++contract NoopPermitReviewToken is MockUSD8 {
++    function permit(address, address, uint256, uint256, uint8, bytes32, bytes32) public override {}
++}
++
++contract FeeReviewToken is MockUSD8 {
++    function _update(address from, address to, uint256 value) internal override {
++        if (from != address(0) && to != address(0)) {
++            super._update(from, address(0), value / 10);
++            super._update(from, to, value - value / 10);
++        } else {
++            super._update(from, to, value);
++        }
++    }
++}
++
++contract EscrowPayReviewTest is EscrowPayTest {
++    function testReviewPermitFrontRun() public {
++        uint256 id = _create();
++        uint256 pd = block.timestamp + 1 hours;
++        (uint8 v, bytes32 r, bytes32 s) = _signPermit(payerKey, address(token), payer, address(escrow), AMOUNT, pd);
++        vm.prank(address(0xBAD));
++        token.permit(payer, address(escrow), AMOUNT, pd, v, r, s);
++        assertEq(token.nonces(payer), 1);
++        vm.prank(payer);
++        vm.expectRevert();
++        escrow.fundWithPermit(id, AMOUNT, pd, v, r, s);
++        assertEq(escrow.getEscrow(id).funded, 0);
++        vm.prank(payer);
++        escrow.fund(id, AMOUNT);
++        assertEq(escrow.getEscrow(id).funded, AMOUNT);
++    }
++
++    function testReviewCancelledGetterStillReportsLockedBalance() public {
++        uint256 id = _create();
++        vm.prank(payer);
++        escrow.fund(id, 40_000_000);
++        vm.prank(payer);
++        escrow.cancel(id);
++        assertEq(token.balanceOf(address(escrow)), 0);
++        assertEq(escrow.unreleased(id), 40_000_000);
++        assertEq(escrow.remainingToFund(id), 60_000_000);
++    }
++
++    function testReviewReleaseAfterDeadlineAndRefundAtBoundary() public {
++        uint256 id = _create();
++        _fundFull(id);
++        vm.warp(deadline);
++        vm.expectRevert(EscrowPay.NotRefundable.selector);
++        escrow.refund(id);
++        vm.warp(deadline + 1);
++        vm.prank(payer);
++        escrow.releaseAll(id);
++        vm.expectRevert(EscrowPay.NotActive.selector);
++        escrow.refund(id);
++        assertEq(token.balanceOf(payee), AMOUNT);
++    }
++
++    function testReviewPermitSuccessAssertionsPassWithNoopPermit() public {
++        NoopPermitReviewToken n = new NoopPermitReviewToken();
++        EscrowPay e = new EscrowPay(address(n));
++        n.mint(payer, AMOUNT);
++        vm.startPrank(payer);
++        n.approve(address(e), type(uint256).max);
++        uint256 id = e.createEscrow(payee, AMOUNT, deadline, "no-op permit");
++        e.fundWithPermit(id, AMOUNT, block.timestamp + 1 hours, 0, bytes32(0), bytes32(0));
++        vm.stopPrank();
++        assertEq(e.getEscrow(id).funded, AMOUNT);
++        assertEq(uint256(e.getEscrow(id).status), uint256(EscrowPay.Status.Active));
++        assertEq(n.balanceOf(address(e)), AMOUNT);
++        assertEq(n.nonces(payer), 0);
++    }
++
++    function testReviewFeeTokenInsolvency() public {
++        FeeReviewToken f = new FeeReviewToken();
++        EscrowPay e = new EscrowPay(address(f));
++        f.mint(payer, AMOUNT);
++        vm.startPrank(payer);
++        f.approve(address(e), AMOUNT);
++        uint256 id = e.createEscrow(payee, AMOUNT, deadline, "fee token");
++        e.fund(id, AMOUNT);
++        assertEq(e.getEscrow(id).funded, AMOUNT);
++        assertEq(f.balanceOf(address(e)), AMOUNT * 9 / 10);
++        vm.expectRevert();
++        e.cancel(id);
++        vm.stopPrank();
++        assertEq(uint256(e.getEscrow(id).status), uint256(EscrowPay.Status.Active));
++    }
++}
+
+exec
+/bin/bash -lc '/home/hatch/.foundry/bin/forge test --match-contract EscrowPayReviewTest --match-test testReview -vv' in /home/hatch/workspace/aevum-builder
+**Inspecting runtime bytecode**
+ succeeded in 11056ms:
+Compiling 2 files with Solc 0.8.26
+Solc 0.8.26 finished in 8.05s
+Compiler run successful!
+
+Ran 5 tests for contracts/test/EscrowPayReview.tmp.t.sol:EscrowPayReviewTest
+[PASS] testReviewCancelledGetterStillReportsLockedBalance() (gas: 383503)
+[PASS] testReviewFeeTokenInsolvency() (gas: 2870312)
+[PASS] testReviewPermitFrontRun() (gas: 497243)
+[PASS] testReviewPermitSuccessAssertionsPassWithNoopPermit() (gas: 2609962)
+[PASS] testReviewReleaseAfterDeadlineAndRefundAtBoundary() (gas: 466004)
+Suite result: ok. 5 passed; 0 failed; 0 skipped; finished in 17.72ms (15.44ms CPU time)
+
+Ran 1 test suite in 21.16ms (17.72ms CPU time): 5 tests passed, 0 failed, 0 skipped (5 total tests)
+
+exec
+/bin/bash -lc "python3 - <<'PY'
+import json
+p='contracts/out/EscrowPay.sol/EscrowPay.json'
+a=json.load(open(p)); rt=bytes.fromhex(a['deployedBytecode']['object'].removeprefix('0x')); init=bytes.fromhex(a['bytecode']['object'].removeprefix('0x'))
+meta=int.from_bytes(rt[-2:],'big'); body=rt[:-meta-2]
+for name,code in [('runtime (metadata removed)',body),('creation prefix',init[:init.find(rt)])]:
+    forbidden=[]; counts={}; i=0
+    while i<len(code):
+        op=code[i];counts[op]=counts.get(op,0)+1
+        if op in (0x49,0x4a,0x5c,0x5d,0x5e):forbidden.append((i,hex(op)))
+        i+=1+(op-0x5f if 0x60<=op<=0x7f else 0)
+    print(name, 'bytes=',len(code),'Cancun opcodes=',forbidden,'SLOAD=',counts.get(0x54,0),'SSTORE=',counts.get(0x55,0),'PUSH0=',counts.get(0x5f,0))
+print('evmVersion=',a['metadata']['settings']['evmVersion'])
+PY" in /home/hatch/workspace/aevum-builder
+ succeeded in 290ms:
+runtime (metadata removed) bytes= 5556 Cancun opcodes= [] SLOAD= 81 SSTORE= 28 PUSH0= 124
+creation prefix bytes= 203 Cancun opcodes= [] SLOAD= 0 SSTORE= 1 PUSH0= 7
+evmVersion= shanghai
+
+**Checking UI terminal getter**
+**Running fork check**
+codex
+All 17 unit tests pass. Five additional review probes confirmed the permit front-running failure, stale terminal-state getters, release after the deadline, insolvency with a fee-charging token, and permit success assertions that still pass with a no-op `permit`.
+
+The compiled creation and runtime code contain no Cancun opcodes. The default `forge test` command fails in fork setup when `AEVUM_RPC_URL` is absent; it does not skip those tests as the comment claims.
+exec
+/bin/bash -lc 'cp contracts/test/EscrowPayReview.tmp.t.sol /tmp/EscrowPayReview.t.sol; AEVUM_RPC_URL=https://rpc-test.qday.info /home/hatch/.foundry/bin/forge test --match-contract EscrowPayForkTest -vv' in /home/hatch/workspace/aevum-builder
+apply patch
+patch: completed
+/home/hatch/workspace/aevum-builder/contracts/test/EscrowPayReview.tmp.t.sol
+ exited 1 in 6409ms:
+Compiling 1 files with Solc 0.8.26
+Solc 0.8.26 finished in 4.89s
+Compiler run successful!
+
+Ran 1 test for contracts/test/EscrowPayFork.t.sol:EscrowPayForkTest
+[FAIL: vm.createSelectFork: could not instantiate forked environment with provider rpc-test.qday.info; failed to retrieve chain ID from fork endpoint; MPP HTTP request to https://rpc-test.qday.info/ failed: HTTP request failed: error sending request: error sending request: client error (Connect): tunnel error: failed to create underlying connection: tcp open error: Operation not permitted (os error 1)] setUp() (gas: 0)
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; finished in 7.87ms (0.00ns CPU time)
+
+Ran 1 test suite in 21.17ms (7.87ms CPU time): 0 tests passed, 1 failed, 0 skipped (1 total tests)
+
+Failing tests:
+Encountered 1 failing test in contracts/test/EscrowPayFork.t.sol:EscrowPayForkTest
+[FAIL: vm.createSelectFork: could not instantiate forked environment with provider rpc-test.qday.info; failed to retrieve chain ID from fork endpoint; MPP HTTP request to https://rpc-test.qday.info/ failed: HTTP request failed: error sending request: error sending request: client error (Connect): tunnel error: failed to create underlying connection: tcp open error: Operation not permitted (os error 1)] setUp() (gas: 0)
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing test in the debugger
+
+**Prioritizing front-running fix**
+**Reassessing finding severity**
+**Adding self-payee finding**
+exec
+/bin/bash -lc "git status --short -- contracts/src contracts/test foundry.toml; nl -ba contracts/lib/openzeppelin-contracts/contracts/token/ERC20/ERC20.sol | sed -n '110,125p;145,155p'" in /home/hatch/workspace/aevum-builder
+ succeeded in 1168ms:
+?? contracts/src/
+?? contracts/test/
+?? foundry.toml
+   110	    /**
+   111	     * @dev See {IERC20-approve}.
+   112	     *
+   113	     * NOTE: If `value` is the maximum `uint256`, the allowance is not updated on
+   114	     * `transferFrom`. This is semantically equivalent to an infinite approval.
+   115	     *
+   116	     * Requirements:
+   117	     *
+   118	     * - `spender` cannot be the zero address.
+   119	     */
+   120	    function approve(address spender, uint256 value) public virtual returns (bool) {
+   121	        address owner = _msgSender();
+   122	        _approve(owner, spender, value);
+   123	        return true;
+   124	    }
+   125	
+   145	        _transfer(from, to, value);
+   146	        return true;
+   147	    }
+   148	
+   149	    /**
+   150	     * @dev Moves a `value` amount of tokens from `from` to `to`.
+   151	     *
+   152	     * This internal function is equivalent to {transfer}, and can be used to
+   153	     * e.g. implement automatic token fees, slashing mechanisms, etc.
+   154	     *
+   155	     * Emits a {Transfer} event.
+
+**Testing self-payee transfer**
+**Prioritizing review findings**
+codex
+**Verdict: FIX-FIRST — make `fundWithPermit` tolerate an already-submitted permit (finding 1).** No HIGH-severity issue found. Core accounting and reentrancy protection hold for an honest ERC-20 that transfers exactly the requested amount.
+
+Validation: all **17 unit tests passed**, including 256 fuzz runs. Five temporary review probes confirmed the behaviors described below. Fork tests could not run because this environment blocks the RPC connection. Contract and existing test sources were left unchanged.
+
+1. **MEDIUM — Permit front-running breaks the advertised funding transaction.**  
+   [EscrowPay.sol:168](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:168)
+
+   Anyone observing the signature can submit it directly to `token.permit`. That consumes the nonce and sets the correct escrow allowance. The payer’s subsequent `fundWithPermit` then reverts because it unconditionally submits the now-used signature.
+
+   I reproduced this: funding remained zero; calling ordinary `fund` afterward succeeded. This is a denial of service against the permit transaction, **not theft or permanent loss**. An attacker can repeat it against newly signed retries.
+
+   **Fix:** wrap `permit` in `try/catch`, then execute `_fund`; `transferFrom` must still enforce sufficient allowance. Keep `onlyPayer` and `nonReentrant`. Add a regression test that submits the permit through a third party before calling `fundWithPermit`.
+
+2. **MEDIUM, conditional — Accounting trusts nominal transfers and can become insolvent with an incompatible token.**  
+   [EscrowPay.sol:181](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:181), [EscrowPay.sol:191](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:191), [EscrowPay.sol:221](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:221)
+
+   `_fund` credits the requested amount without checking tokens received. My fee-token probe credited 100 units while receiving 90; cancelling then reverted for insufficient balance. With multiple escrows sharing the contract balance, one escrow’s payout can consume another’s backing. A token returning `true` without moving funds produces the same accounting mismatch. Outgoing transfer fees can also underpay the payee while recording full release.
+
+   **Fix:** explicitly restrict deployment to the verified, exact-transfer tUSD8 implementation. Consider rejecting incoming transfers whose balance delta differs from `amount`. `SafeERC20` supports missing return values but does **not** solve fees or dishonest tokens; arbitrary malicious tokens remain a trust boundary.
+
+   This is **not a demonstrated tUSD8 vulnerability**, and users cannot replace the immutable token. It is nonblocking under the stated trusted-token assumption.
+
+3. **LOW — Setting the escrow contract itself as payee permanently traps released funds.**  
+   [EscrowPay.sol:127](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:127), [EscrowPay.sol:211](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:211)
+
+   `createEscrow` accepts `payee == address(this)`. With standard ERC-20 behavior, `releaseAll` transfers from the escrow to itself, leaving its token balance unchanged while marking the escrow `Completed`. Cancel/refund then reject the terminal status, and no recovery function exists.
+
+   **Fix:** reject `payee == address(this)` and add a regression test.
+
+4. **LOW — Terminal escrows report balances that are no longer locked or fundable.**  
+   [EscrowPay.sol:111](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:111), [EscrowPay.sol:117](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:117), [EscrowPay.sol:230](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:230), [EscrowPay.sol:245](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:245)
+
+   Cancellation/refund leave `funded` and `released` unchanged. After funding 40/100 and cancelling, my probe observed:
+   - Contract token balance: 0.
+   - `unreleased(id)`: 40.
+   - `remainingToFund(id)`: 60, although funding is prohibited.
+
+   Terminal-status checks prevent a second payout, so this is a reporting defect rather than double spending.
+
+   **Fix:** preserve historical counters, but make these availability getters return zero for terminal statuses. Alternatively, explicitly track refunded amounts and distinguish historical totals from current balances.
+
+5. **LOW — Permit success tests do not independently establish permit authorization.**  
+   [EscrowPay.t.sol:93](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPay.t.sol:93), [EscrowPay.t.sol:183](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPay.t.sol:183), [EscrowPayFork.t.sol:32](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPayFork.t.sol:32), [EscrowPayFork.t.sol:54](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPayFork.t.sol:54)
+
+   Both fixtures preapprove unlimited allowance. Their positive permit tests assert funding/status, but never nonce advancement or allowance replacement. I reproduced equivalent success assertions using a token with a no-op `permit`, even with invalid signature data.
+
+   The expired-signature test provides separate negative coverage; this finding concerns the positive tests’ claims.
+
+   **Fix:** start permit tests with zero allowance; assert nonce increments exactly once and the finite permit allowance is consumed. Separately test replacement of existing allowance, replay, wrong signer/spender/domain, and rollback of nonce/allowance when funding fails.
+
+6. **LOW — The fuzz and attack tests prove narrower properties than their descriptions suggest.**  
+   [EscrowPay.t.sol:274](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPay.t.sol:274), [EscrowPay.t.sol:354](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPay.t.sol:354)
+
+   The fuzz test constrains every release to `0..AMOUNT` and performs only one release. It never fuzzes an excessive request or cumulative release sequence. The explicit over-release test helps, but there is no stateful accounting invariant.
+
+   The two reentrancy tests are **not vacuous**: they assert an attempted callback and the exact `Reentrancy()` error. However, they cover only fund→fund and release→release callbacks. There is no callback during permit, cancel, refund, or cross-function execution.
+
+   **Fix:** add stateful, multi-escrow sequences checking `released <= funded <= amount` and backing of outstanding liabilities. Add malicious-permit/cross-function callbacks, failed-transfer rollback tests, unauthorized `fundWithPermit`/`releaseAll`/`cancel` calls, terminal-state repeat attempts, and deadline boundary tests.
+
+7. **LOW — Fork tests fail by default rather than skip, and do not pin the intended chain/state.**  
+   [EscrowPayFork.t.sol:9](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPayFork.t.sol:9), [EscrowPayFork.t.sol:23](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPayFork.t.sol:23)
+
+   Plain `forge test` fails in setup when `AEVUM_RPC_URL` is missing; the “skipped by default” comment is incorrect. Fork setup also lacks an assertion for chain 44005 and selects the latest block, reducing reproducibility.
+
+   **Fix:** explicitly skip optional fork tests or separate their execution profile; require them in the release check. Assert chain ID, token code presence, and expected decimals, and pin a known block.
+
+The remaining security checks resolve as follows:
+
+- **Reentrancy and CEI:** the storage lock at [EscrowPay.sol:84](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:84) covers all six money-moving entry points and executes before token interactions. `_fund`, `_release`, `cancel`, and `refund` update state before transfer. `fundWithPermit` is **not strictly CEI**: its permit interaction precedes `_fund` validation/effects. Nevertheless, the already-held lock prevents monetary reentry, and subsequent failure atomically rolls back permit changes. Reentrant `createEscrow` can only append a new escrow; it cannot change existing balances.
+- **Accounting/access:** checked arithmetic and explicit bounds maintain `released <= funded <= amount`. Releases require full activation. Terminal statuses prevent duplicate payout. Funding, both release methods, and cancellation require the payer; creation assigns the caller as payer. Permissionless refund always pays the recorded payer. Cancellation before any release is explicitly allowed behavior.
+- **Permit digest:** both signing helpers use the correct EIP-2612 struct and `0x1901` prefix with the token’s reported domain and current nonce. The escrow delegates verification to the token. Permit replaces allowance rather than adding to it. Real-token domain behavior remains unverified here.
+- **Deadline:** refund requires `timestamp > deadline`; it fails at equality. Funding and release remain possible after expiry until refund executes. Consequently, an authorized release and permissionless refund can race after expiry. If the deadline is intended as a hard release cutoff, add that check; the current documentation does not clearly require it.
+- **Shanghai:** [foundry.toml:7](/home/hatch/workspace/aevum-builder/foundry.toml:7) targets Shanghai with Solidity 0.8.26. Inspection of compiled creation/runtime instructions found no `TLOAD`, `TSTORE`, `MCOPY`, `BLOBHASH`, or `BLOBBASEFEE`. `PUSH0` is valid on Shanghai. EscrowPay invokes no unavailable precompile.
+
+**FIX-FIRST: resolve finding 1 before shipping the advertised permit flow.** Findings 2–7 describe conditional token risks, recoverability/reporting defects, and validation gaps; none establishes unauthorized withdrawal against honest tUSD8.
+tokens used
+64,023
+**Verdict: FIX-FIRST — make `fundWithPermit` tolerate an already-submitted permit (finding 1).** No HIGH-severity issue found. Core accounting and reentrancy protection hold for an honest ERC-20 that transfers exactly the requested amount.
+
+Validation: all **17 unit tests passed**, including 256 fuzz runs. Five temporary review probes confirmed the behaviors described below. Fork tests could not run because this environment blocks the RPC connection. Contract and existing test sources were left unchanged.
+
+1. **MEDIUM — Permit front-running breaks the advertised funding transaction.**  
+   [EscrowPay.sol:168](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:168)
+
+   Anyone observing the signature can submit it directly to `token.permit`. That consumes the nonce and sets the correct escrow allowance. The payer’s subsequent `fundWithPermit` then reverts because it unconditionally submits the now-used signature.
+
+   I reproduced this: funding remained zero; calling ordinary `fund` afterward succeeded. This is a denial of service against the permit transaction, **not theft or permanent loss**. An attacker can repeat it against newly signed retries.
+
+   **Fix:** wrap `permit` in `try/catch`, then execute `_fund`; `transferFrom` must still enforce sufficient allowance. Keep `onlyPayer` and `nonReentrant`. Add a regression test that submits the permit through a third party before calling `fundWithPermit`.
+
+2. **MEDIUM, conditional — Accounting trusts nominal transfers and can become insolvent with an incompatible token.**  
+   [EscrowPay.sol:181](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:181), [EscrowPay.sol:191](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:191), [EscrowPay.sol:221](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:221)
+
+   `_fund` credits the requested amount without checking tokens received. My fee-token probe credited 100 units while receiving 90; cancelling then reverted for insufficient balance. With multiple escrows sharing the contract balance, one escrow’s payout can consume another’s backing. A token returning `true` without moving funds produces the same accounting mismatch. Outgoing transfer fees can also underpay the payee while recording full release.
+
+   **Fix:** explicitly restrict deployment to the verified, exact-transfer tUSD8 implementation. Consider rejecting incoming transfers whose balance delta differs from `amount`. `SafeERC20` supports missing return values but does **not** solve fees or dishonest tokens; arbitrary malicious tokens remain a trust boundary.
+
+   This is **not a demonstrated tUSD8 vulnerability**, and users cannot replace the immutable token. It is nonblocking under the stated trusted-token assumption.
+
+3. **LOW — Setting the escrow contract itself as payee permanently traps released funds.**  
+   [EscrowPay.sol:127](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:127), [EscrowPay.sol:211](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:211)
+
+   `createEscrow` accepts `payee == address(this)`. With standard ERC-20 behavior, `releaseAll` transfers from the escrow to itself, leaving its token balance unchanged while marking the escrow `Completed`. Cancel/refund then reject the terminal status, and no recovery function exists.
+
+   **Fix:** reject `payee == address(this)` and add a regression test.
+
+4. **LOW — Terminal escrows report balances that are no longer locked or fundable.**  
+   [EscrowPay.sol:111](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:111), [EscrowPay.sol:117](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:117), [EscrowPay.sol:230](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:230), [EscrowPay.sol:245](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:245)
+
+   Cancellation/refund leave `funded` and `released` unchanged. After funding 40/100 and cancelling, my probe observed:
+   - Contract token balance: 0.
+   - `unreleased(id)`: 40.
+   - `remainingToFund(id)`: 60, although funding is prohibited.
+
+   Terminal-status checks prevent a second payout, so this is a reporting defect rather than double spending.
+
+   **Fix:** preserve historical counters, but make these availability getters return zero for terminal statuses. Alternatively, explicitly track refunded amounts and distinguish historical totals from current balances.
+
+5. **LOW — Permit success tests do not independently establish permit authorization.**  
+   [EscrowPay.t.sol:93](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPay.t.sol:93), [EscrowPay.t.sol:183](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPay.t.sol:183), [EscrowPayFork.t.sol:32](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPayFork.t.sol:32), [EscrowPayFork.t.sol:54](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPayFork.t.sol:54)
+
+   Both fixtures preapprove unlimited allowance. Their positive permit tests assert funding/status, but never nonce advancement or allowance replacement. I reproduced equivalent success assertions using a token with a no-op `permit`, even with invalid signature data.
+
+   The expired-signature test provides separate negative coverage; this finding concerns the positive tests’ claims.
+
+   **Fix:** start permit tests with zero allowance; assert nonce increments exactly once and the finite permit allowance is consumed. Separately test replacement of existing allowance, replay, wrong signer/spender/domain, and rollback of nonce/allowance when funding fails.
+
+6. **LOW — The fuzz and attack tests prove narrower properties than their descriptions suggest.**  
+   [EscrowPay.t.sol:274](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPay.t.sol:274), [EscrowPay.t.sol:354](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPay.t.sol:354)
+
+   The fuzz test constrains every release to `0..AMOUNT` and performs only one release. It never fuzzes an excessive request or cumulative release sequence. The explicit over-release test helps, but there is no stateful accounting invariant.
+
+   The two reentrancy tests are **not vacuous**: they assert an attempted callback and the exact `Reentrancy()` error. However, they cover only fund→fund and release→release callbacks. There is no callback during permit, cancel, refund, or cross-function execution.
+
+   **Fix:** add stateful, multi-escrow sequences checking `released <= funded <= amount` and backing of outstanding liabilities. Add malicious-permit/cross-function callbacks, failed-transfer rollback tests, unauthorized `fundWithPermit`/`releaseAll`/`cancel` calls, terminal-state repeat attempts, and deadline boundary tests.
+
+7. **LOW — Fork tests fail by default rather than skip, and do not pin the intended chain/state.**  
+   [EscrowPayFork.t.sol:9](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPayFork.t.sol:9), [EscrowPayFork.t.sol:23](/home/hatch/workspace/aevum-builder/contracts/test/EscrowPayFork.t.sol:23)
+
+   Plain `forge test` fails in setup when `AEVUM_RPC_URL` is missing; the “skipped by default” comment is incorrect. Fork setup also lacks an assertion for chain 44005 and selects the latest block, reducing reproducibility.
+
+   **Fix:** explicitly skip optional fork tests or separate their execution profile; require them in the release check. Assert chain ID, token code presence, and expected decimals, and pin a known block.
+
+The remaining security checks resolve as follows:
+
+- **Reentrancy and CEI:** the storage lock at [EscrowPay.sol:84](/home/hatch/workspace/aevum-builder/contracts/src/EscrowPay.sol:84) covers all six money-moving entry points and executes before token interactions. `_fund`, `_release`, `cancel`, and `refund` update state before transfer. `fundWithPermit` is **not strictly CEI**: its permit interaction precedes `_fund` validation/effects. Nevertheless, the already-held lock prevents monetary reentry, and subsequent failure atomically rolls back permit changes. Reentrant `createEscrow` can only append a new escrow; it cannot change existing balances.
+- **Accounting/access:** checked arithmetic and explicit bounds maintain `released <= funded <= amount`. Releases require full activation. Terminal statuses prevent duplicate payout. Funding, both release methods, and cancellation require the payer; creation assigns the caller as payer. Permissionless refund always pays the recorded payer. Cancellation before any release is explicitly allowed behavior.
+- **Permit digest:** both signing helpers use the correct EIP-2612 struct and `0x1901` prefix with the token’s reported domain and current nonce. The escrow delegates verification to the token. Permit replaces allowance rather than adding to it. Real-token domain behavior remains unverified here.
+- **Deadline:** refund requires `timestamp > deadline`; it fails at equality. Funding and release remain possible after expiry until refund executes. Consequently, an authorized release and permissionless refund can race after expiry. If the deadline is intended as a hard release cutoff, add that check; the current documentation does not clearly require it.
+- **Shanghai:** [foundry.toml:7](/home/hatch/workspace/aevum-builder/foundry.toml:7) targets Shanghai with Solidity 0.8.26. Inspection of compiled creation/runtime instructions found no `TLOAD`, `TSTORE`, `MCOPY`, `BLOBHASH`, or `BLOBBASEFEE`. `PUSH0` is valid on Shanghai. EscrowPay invokes no unavailable precompile.
+
+**FIX-FIRST: resolve finding 1 before shipping the advertised permit flow.** Findings 2–7 describe conditional token risks, recoverability/reporting defects, and validation gaps; none establishes unauthorized withdrawal against honest tUSD8.

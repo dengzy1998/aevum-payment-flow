@@ -1,0 +1,10 @@
+cache/
+contracts/out/
+contracts/cache/
+contracts/lib/
+node_modules/
+.env
+.env.local
+*.keystore
+broadcast/
+.DS_Store

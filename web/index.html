@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EscrowPay — milestone escrow in tUSD8 on Aevum</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  h1 { font-size: 1.6rem; } h2 { font-size: 1.15rem; margin-top: 2rem; }
+  .card { border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+  label { display: block; margin: .5rem 0 .2rem; font-weight: 600; }
+  input { width: 100%; padding: .5rem; box-sizing: border-box; }
+  button { padding: .6rem 1rem; margin-top: .8rem; cursor: pointer; }
+  #status { white-space: pre-wrap; background: #f6f6f6; padding: .8rem; border-radius: 6px; min-height: 2.5rem; }
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  td, th { border-bottom: 1px solid #ddd; padding: .4rem; text-align: left; }
+  .muted { color: #666; font-size: .9rem; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.min.js"></script>
+<script src="config.js"></script>
+</head>
+<body>
+<h1>EscrowPay</h1>
+<p>Milestone escrow for work, paid in <b>tUSD8</b> on the QDay Aevum testnet (chain 44005).
+Lock funds for a job, release them per milestone, refund what's unreleased after the deadline.</p>
+<p class="muted">Aevum Builder Challenge #1 · No login, no server — this page talks to the contract directly through MetaMask.
+Get test tokens at <a href="https://faucet.qday.info" target="_blank" rel="noopener">faucet.qday.info</a>.</p>
+
+<div class="card">
+  <button id="connectBtn">Connect wallet</button>
+  <span id="account"></span>
+  <p>tUSD8 balance: <b id="balance">—</b></p>
+  <p class="muted" id="contractLine">Contract: not deployed yet — see README.</p>
+</div>
+
+<div class="card">
+  <h2>1 · Create an escrow</h2>
+  <label>Payee address</label><input id="payee" placeholder="0x…">
+  <label>Amount (tUSD8)</label><input id="amount" placeholder="e.g. 100">
+  <label>Deadline (days from now)</label><input id="days" value="7">
+  <label>Memo</label><input id="memo" placeholder="e.g. Landing page build">
+  <button id="createBtn">Create escrow</button>
+</div>
+
+<div class="card">
+  <h2>2 · Fund / release / refund</h2>
+  <label>Escrow id</label><input id="escrowId" placeholder="0">
+  <label>Amount (tUSD8, for fund / release)</label><input id="opAmount" placeholder="e.g. 30">
+  <button id="fundBtn">Fund (approve + lock)</button>
+  <button id="fundPermitBtn">Fund with permit (one tx)</button>
+  <button id="releaseBtn">Release to payee</button>
+  <button id="cancelBtn">Cancel (refund, before any release)</button>
+  <button id="refundBtn">Refund after deadline</button>
+</div>
+
+<div class="card">
+  <h2>Escrows</h2>
+  <button id="refreshBtn">Refresh list</button>
+  <table><thead><tr><th>id</th><th>payee</th><th>amount</th><th>funded</th><th>released</th><th>status</th></tr></thead>
+  <tbody id="escrowRows"><tr><td colspan="6">—</td></tr></tbody></table>
+</div>
+
+<div class="card"><h2>Status</h2><div id="status">Ready.</div></div>
+
+<script src="app.js"></script>
+</body>
+</html>
