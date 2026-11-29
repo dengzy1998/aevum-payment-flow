@@ -30,9 +30,10 @@ Milestone escrow for freelancer and agent work, paid in tUSD8: the payer locks f
 - Repo: https://github.com/dengzy1998/aevum-payment-flow
 - Live demo UI: https://dengzy1998.github.io/aevum-payment-flow/web/
 - Contract (explorer): https://explorer-test.qday.info/address/0x42227D4dE6e6E1C1dd72990fc24BAc3DfBF3D106
-- Demo video: (fill in after the final render — demo-video/demo-video-final.mp4, upload to YouTube unlisted)
+- Demo video: `demo-video/demo-video-final.mp4` (v4, 109.33s, 1920x1080, SHA-256 `f126cb31aaac08b557f3b42c070d7ab7c3f3d963fe98d3f0ab93ffb6eb384e7d`) — approved, Xingchi review round 4 verdict **ship** 2026-11-29 (4 review rounds total; rounds 1-2 rework/revise, round 3 revise-then-ship, round 4 ship, zero new findings). YouTube unlisted link: pending upload (parent's browser).
 
 ## Submission checklist
-- [ ] Demo video final (Xingchi review ≥2 rounds) + YouTube unlisted link
+- [x] Demo video final (Xingchi review 4 rounds, verdict ship 2026-11-29) — `demo-video/demo-video-final.mp4`
+- [ ] YouTube unlisted upload + link (parent's browser)
 - [ ] Form filled with the values above
 - [ ] Build submitted; record the DoraHacks build URL + status
