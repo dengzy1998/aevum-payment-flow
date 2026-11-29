@@ -27,7 +27,7 @@ the deadline. No one can move the money except through the rules in the contract
 | tUSD8 | [`0x456569838f1d43009A91ebA4263147Afd7233483`](https://explorer-test.qday.info/address/0x456569838f1d43009A91ebA4263147Afd7233483) |
 | RPC | `https://rpc-test.qday.info` |
 | Explorer | `https://explorer-test.qday.info` |
-| Demo UI | GitHub Pages (this repo) — connect MetaMask, add the Aevum network from the page |
+| Demo UI | [GitHub Pages](https://dengzy1998.github.io/aevum-payment-flow/web/) — connect MetaMask, add the Aevum network from the page |
 | Deployed from commit | [`5a6a6d5`](https://github.com/dengzy1998/aevum-payment-flow/commit/5a6a6d5) (2026-11-29) |
 | End-to-end on testnet | escrow #0, 0.5 tUSD8: create [`0x7281a5d2…`](https://explorer-test.qday.info/tx/0x7281a5d21c8b875cd92b4f396dfc013022ab4309765e99ebc63cb0b9a56faac4) → fund [`0x5dd2eb20…`](https://explorer-test.qday.info/tx/0x5dd2eb2027592a0be72ee7e233e4bf5383389b985f40b71b3f0f482495dc61cf) → release 0.15 [`0x7c8ff543…`](https://explorer-test.qday.info/tx/0x7c8ff54338fd056650b163e702fe98dba0a8de027b0f9e2edb96d3e92683ea71) → releaseAll [`0x0734ace0…`](https://explorer-test.qday.info/tx/0x0734ace02ce30c0b8de74c931509b339c0d53e56990d4868cbb02bcea88906b9). Escrow Completed; payee received exactly 0.5 tUSD8; contract holds 0. |
 

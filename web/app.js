@@ -30,6 +30,48 @@ const STATUS = ["Created", "Active", "Completed", "Cancelled", "Refunded"];
 
 let provider, signer, account, escrow, token;
 
+// Generation counter for status messages: the startup read-only load is
+// async, and the user may connect (or transact) while it is still pending.
+// A startup update must never overwrite a newer connection/transaction
+// status, so each startup update only applies if the generation it captured
+// is still current.
+let statusGen = 0;
+
+const WRITE_BTNS = ["createBtn", "fundBtn", "fundPermitBtn", "releaseBtn", "cancelBtn", "refundBtn"];
+function setWriteEnabled(on) { for (const id of WRITE_BTNS) $(id).disabled = !on; }
+function needSigner() {
+  if (signer) return true;
+  log("Connect a wallet first to transact — this page is read-only until then.");
+  return false;
+}
+
+// Read-only mode: anyone can open the page and see the deployed escrows
+// without a wallet. Uses the public RPC (no signing, no MetaMask needed).
+// Writing (create/fund/release/cancel/refund) still needs connect() + signer.
+async function initReadOnly() {
+  setWriteEnabled(false);
+  if (typeof ethers === "undefined") {
+    log("Failed to load ethers.js — check your connection and reload.");
+    return;
+  }
+  const gen = statusGen; // startup updates apply only if nothing connected since
+  try {
+    provider = new ethers.JsonRpcProvider(CONFIG.rpcUrl);
+    if (CONFIG.escrowAddress) {
+      escrow = new ethers.Contract(CONFIG.escrowAddress, ESCROW_ABI, provider);
+      $("contractLine").innerHTML = 'Contract: <a href="' + CONFIG.explorer + "/address/" + CONFIG.escrowAddress + '" target="_blank" rel="noopener">' + CONFIG.escrowAddress + "</a>";
+    } else {
+      $("contractLine").textContent = "Contract: not deployed yet — see README.";
+    }
+    await refreshList();
+    if (gen !== statusGen) return; // user connected meanwhile — keep their status
+    log("Read-only view of the deployed contract — connect a wallet to transact.");
+  } catch (e) {
+    if (gen !== statusGen) return; // user connected meanwhile — keep their status
+    log("Read-only view unavailable (" + (e.reason || e.message) + ") — check the RPC, or connect a wallet.");
+  }
+}
+
 const $ = (id) => document.getElementById(id);
 function log(msg) { $("status").textContent = msg; }
 function toUnits(str) { return ethers.parseUnits(String(str), CONFIG.tusd8Decimals); }
@@ -56,11 +98,13 @@ async function ensureNetwork() {
 
 async function connect() {
   if (!window.ethereum) { log("MetaMask not found — install it to use this demo."); return; }
+  statusGen++; // a connection is starting — suppress pending startup status updates
   provider = new ethers.BrowserProvider(window.ethereum);
   await provider.send("eth_requestAccounts", []);
   await ensureNetwork();
   signer = await provider.getSigner();
   account = await signer.getAddress();
+  setWriteEnabled(true);
   $("account").textContent = "Connected: " + account;
   token = new ethers.Contract(CONFIG.tusd8, ERC20_ABI, signer);
   if (CONFIG.escrowAddress) {
@@ -91,6 +135,7 @@ async function refreshList() {
 }
 
 async function createEscrow() {
+  if (!needSigner()) return;
   const payee = $("payee").value.trim();
   const amount = toUnits($("amount").value.trim());
   const deadline = Math.floor(Date.now() / 1000) + Number($("days").value) * 86400;
@@ -103,6 +148,7 @@ async function createEscrow() {
 }
 
 async function fund(usePermit) {
+  if (!needSigner()) return;
   const id = Number($("escrowId").value);
   const amount = toUnits($("opAmount").value.trim());
   if (usePermit) {
@@ -141,6 +187,7 @@ async function fund(usePermit) {
 }
 
 async function release() {
+  if (!needSigner()) return;
   const id = Number($("escrowId").value);
   const amount = toUnits($("opAmount").value.trim());
   log("Releasing…");
@@ -151,6 +198,7 @@ async function release() {
 }
 
 async function cancel() {
+  if (!needSigner()) return;
   const id = Number($("escrowId").value);
   log("Cancelling…");
   const tx = await escrow.cancel(id);
@@ -160,6 +208,7 @@ async function cancel() {
 }
 
 async function refund() {
+  if (!needSigner()) return;
   const id = Number($("escrowId").value);
   log("Refunding…");
   const tx = await escrow.refund(id);
@@ -176,3 +225,6 @@ $("releaseBtn").addEventListener("click", () => release().catch((e) => log("Erro
 $("cancelBtn").addEventListener("click", () => cancel().catch((e) => log("Error: " + (e.reason || e.message))));
 $("refundBtn").addEventListener("click", () => refund().catch((e) => log("Error: " + (e.reason || e.message))));
 $("refreshBtn").addEventListener("click", () => { refreshBalance(); refreshList(); });
+
+// Load the escrow table read-only on page load — no wallet needed.
+initReadOnly();
