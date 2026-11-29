@@ -120,10 +120,18 @@ and serve `web/` (or enable GitHub Pages on this repo).
 
 ```bash
 export RPC_URL=https://rpc-test.qday.info
-export PRIVATE_KEY=0x...   # TEST wallet only
+export PRIVATE_KEY=0x...   # TEST wallet only — never a real-money key
 export ESCROW=0x...        # deployed EscrowPay address
 bash examples/demo.sh
 ```
+
+A fresh run replays the same flow and economics on a **new** escrow — it
+creates a new escrow ID with new transaction hashes; it does not reproduce
+the recorded escrow #0 from the demo video. `demo.sh` resolves the new ID
+from `escrowCount()`, so it re-runs cleanly. The video's terminal scene
+shows the three setup exports (`RPC_URL`, `PRIVATE_KEY`, `ESCROW`) on
+screen before the command; the full recorded log is
+`examples/e2e-20261129.log`.
 
 ## Known limitations (honest notes)
 
