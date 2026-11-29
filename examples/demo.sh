@@ -11,6 +11,7 @@ TUSD8=0x456569838f1d43009A91ebA4263147Afd7233483
 ME=$(cast wallet address --private-key "$PRIVATE_KEY")
 PAYEE=${PAYEE:-0x000000000000000000000000000000000000dEaD}
 AMOUNT=${AMOUNT:-100000000}   # 100 tUSD8 (6 decimals)
+RELEASE1=${RELEASE1:-30000000}  # first milestone release (base units)
 DEADLINE=$(( $(date +%s) + 7*86400 ))
 
 echo "== EscrowPay demo =="
@@ -29,9 +30,9 @@ cast send --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" --legacy "$TUSD8" \
 cast send --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" --legacy "$ESCROW" \
   "fund(uint256,uint256)" 0 "$AMOUNT"
 
-echo "== 3. release 30 tUSD8 (milestone 1) =="
+echo "== 3. release $RELEASE1 base units (milestone 1) =="
 cast send --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" --legacy "$ESCROW" \
-  "release(uint256,uint256)" 0 30000000
+  "release(uint256,uint256)" 0 "$RELEASE1"
 
 echo "== 4. release the rest (milestone 2) =="
 cast send --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" --legacy "$ESCROW" \
