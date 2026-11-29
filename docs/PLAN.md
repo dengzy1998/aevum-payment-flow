@@ -81,3 +81,14 @@ docs/PLAN.md                        this file
 - Testnet faucet access for the deployer wallet (no funds needed for Phase 1).
 - DoraHacks registration confirmation (browser task running in parallel).
 - Nothing else: no KYC, no payment, no personal wallets involved.
+
+## Status — Phase 1 complete (2026-11-29)
+
+- Repo public at https://github.com/dengzy1998/aevum-payment-flow, commit `b57bbbc`.
+- Contract + 31 unit tests + 2 fork tests (real tUSD8, pinned block 4401231),
+  all green; anvil smoke test green; Xingchi review FIX-FIRST addressed
+  (see docs/REVIEW-20261129.md).
+- NOT done yet (Phase 2): testnet deployment (needs faucet tQDAY + tUSD8 for
+  a fresh agent test wallet), DoraHacks registration (parallel browser task),
+  GitHub Pages for the demo UI, demo video, DoraHacks submission.
+  Deadline Dec 11 16:00 CST.
